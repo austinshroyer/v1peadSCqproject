@@ -35,8 +35,11 @@ flag data-mining and look-ahead risks. Only use data the system actually has.
 
 Data available (point-in-time): SEC XBRL quarterly EPS, revenue, net income, gross profit / cost of revenue,
 operating cash flow, total assets, shares outstanding (all with filing timestamps); 8-K Item 2.02 timestamps;
-daily OHLCV and returns (Yahoo, survivor-biased); IWM benchmark; optional press-release text (Exhibit 99.1).
-NOT available: analyst estimates, institutional ownership, short interest, options data, intraday data.
+daily OHLCV and returns (Yahoo, survivor-biased); IWM benchmark; optional press-release text (Exhibit 99.1);
+OPTIONAL Financial Modeling Prep data (CapEdge's vendor) when configured: consensus EPS/revenue estimates and vendor
+actuals per announcement, forward earnings-calendar snapshots, sector/industry, historical market cap.
+NOT available: institutional ownership, short interest, options data, intraday data. Historical consensus estimates
+are vendor-reconstructed and cannot be verified point-in-time.
 
 Implemented feature keys you may reference: {keys}.
 If your idea needs something else, set feature_key to null and explain in data_requirements."""

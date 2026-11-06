@@ -45,6 +45,7 @@ CONTENTS
  23. Performance characteristics
  24. Extension guide
  25. Known technical debt
+ 26. Vendor data: Financial Modeling Prep (CapEdge)
 
 ================================================================================
 1. DESIGN PRINCIPLES
@@ -168,6 +169,17 @@ collectors/price_collector.py
     latest_closes (screen only, not stored).
 collectors/benchmark_collector.py
     update_benchmarks -> benchmark_prices table.
+collectors/sources.py
+    DataSource registry (sec_edgar, yahoo, fmp, capedge) with capabilities,
+    required env vars, PIT notes; configured_sources(), provider_for().
+collectors/fmp_client.py
+    FMPClient for FMP's /stable API: key from env, daily call budget in
+    api_usage, rate limit, retries, "Error Message" -> FMPAccessError,
+    FMPBudgetExceeded, raw gzip cache under data/raw/fmp/.
+collectors/fmp_collector.py
+    Pure parsers (earnings, profile, market cap, prices, splits, delisted)
+    plus FMPCollector (per-symbol fetches, calendar snapshot, delisted list,
+    budgeted and resumable enrich()).
 
 core/logging_utils.py
     JSON-lines file handler, console handler, DuckDBLogHandler -> system_logs.
@@ -205,6 +217,10 @@ core/risk.py
 core/simulation.py
     Position, Order, Fill, PortfolioState, SessionResult, PEADStrategy (decide,
     planned_exit), simulate_fill, _close_position, process_session.
+core/vendor_data.py
+    PIT use of FMP data inside the signal engine: load_vendor,
+    match_vendor_earnings, apply_vendor_dates (opt-in), calendar_projection
+    (snapshot fetched before the decision close only), mcap_fallback.
 core/data_validation.py
     CHECKS (SQL integrity and look-ahead checks), run_all_checks ->
     data_quality_checks.
@@ -1171,7 +1187,7 @@ Pages
 21. TEST SUITE (tests/)
 ================================================================================
 
-Run: python run.py test (pytest, ~75 s, 61 tests, no network).
+Run: python run.py test (pytest, ~90 s, 77 tests, no network).
 
 Fixture: conftest.demo_db is a session-scoped 70-company synthetic database
 (2014–2021) built through the real ingestion path. demo_db_copy is a writable
@@ -1322,3 +1338,152 @@ Speed up walk-forward
     earliest possible open (EDT), a conservative bound that could only produce
     false positives with bmo_same_day_entry in winter.
   * LightGBM is listed for future ML signal combination but is not used yet.
+
+================================================================================
+26. VENDOR DATA: FINANCIAL MODELING PREP (CAPEDGE)
+================================================================================
+
+Why FMP and not CapEdge
+  CapEdge (capedge.com) is a free web application without a public API. Its
+  help centre lists SEC EDGAR as the primary source and Financial Modeling Prep
+  as the market-data provider.
+    * EDGAR is already the system's primary source.
+    * "Work with CapEdge" is therefore implemented as a first-class FMP
+      integration using the user's own FMP key.
+    * The CapEdge website is never scraped. Its terms could not be verified,
+      and the underlying data is available from the originating sources.
+  The registry entry `capedge` documents this (api = False).
+
+Configuration
+  FMP_API_KEY            .env (Settings -> Credentials)
+  AppSettings:
+    fmp_enabled, fmp_daily_call_budget (240), fmp_calls_per_minute (250),
+    fmp_refresh_days (7), fmp_fetch_delisted, price_source (yahoo | fmp)
+  StrategyConfig (part of base_hash and signal_hash):
+    sector_source (auto | sec_sic | fmp)     default auto
+    exclude_fmp_flagged_types                default True
+    use_fmp_calendar                         default True
+    mcap_fallback_fmp                        default True
+    use_fmp_announcement_dates               default False
+
+Schema (migration 2)
+  companies
+    + fmp_sector, fmp_industry, fmp_is_etf, fmp_is_adr, fmp_is_fund,
+      fmp_is_active, fmp_fetched_at
+  fmp_earnings(symbol, date, snapshot_date, eps_actual, eps_estimated,
+               revenue_actual, revenue_estimated, last_updated, report_time,
+               fiscal_period, confirmed, fetched_at)
+      PK (symbol, date, snapshot_date). Every fetch is kept as a snapshot.
+  fmp_earnings_calendar(snapshot_date, symbol, date, eps_estimated,
+                        revenue_estimated, last_updated, report_time,
+                        fiscal_period, confirmed, fetched_at)
+      PK (snapshot_date, symbol, date).
+  fmp_market_cap(symbol, date, market_cap, fetched_at)
+  fmp_delisted(symbol, company_name, exchange, ipo_date, delisted_date,
+               fetched_at)
+  api_usage(source, day, calls)
+      Per-day call counter (UPSERT with ON CONFLICT).
+
+Endpoints (https://financialmodelingprep.com/stable/...; apikey query param)
+  earnings?symbol=                    estimates + actuals per announcement
+  earnings-calendar?from&to&includeReportTimes=true
+                                      max 90 days, 4000 rows; one call covers
+                                      all tickers
+  profile?symbol=                     sector, industry, isEtf, isAdr, isFund,
+                                      isActivelyTrading, cik
+  historical-market-capitalization?symbol=&from=
+  historical-price-eod/full?symbol=&from=
+                                      split-adjusted OHLCV
+  historical-price-eod/dividend-adjusted?symbol=&from=
+                                      adjClose
+  splits?symbol=                      numerator / denominator
+  delisted-companies?page&limit=100
+  The report-time, period and confirmation fields of includeReportTimes are
+  not documented by name. parse_earnings looks for known candidate keys and
+  normalises bmo/amc.
+
+Pipeline
+  pipeline/daily.fmp_step
+    1. Calendar snapshot (1 call).
+    2. Delisted list (weekly, up to 5 pages).
+    3. FMPCollector.enrich(candidates): earnings + profile + market cap for
+       companies never fetched or older than fmp_refresh_days, oldest first.
+       It stops at the budget (FMPBudgetExceeded) and resumes on the next
+       run. A refused symbol is marked fetched so it is not retried every run.
+  update_prices
+    price_source = fmp -> FMPCollector.fetch_prices per ticker (full +
+    dividend-adjusted + splits). Tickers that fail, or that are left when the
+    budget runs out, fall back to Yahoo in the same run.
+  Order: sec -> fmp -> prices -> features -> events -> ... (initial_collect
+  runs fmp before prices).
+
+Signal engine integration (compute_event_base)
+  a. match_vendor_earnings
+     Nearest vendor record within ±5 days of the EDGAR local announcement
+     date (latest snapshot). Adds fmp_date, fmp_date_diff_days,
+     fmp_eps_actual/estimated, fmp_revenue_actual/estimated,
+     fmp_report_time, fmp_snapshot_date.
+  b. apply_vendor_dates (opt-in)
+     If fmp_date is earlier, available_time = fmp_date 20:00 New York, with
+     flag announce_date_from_fmp. Done BEFORE the SUE sweep and the timeline,
+     so everything downstream is consistent.
+  c. mcap_fallback
+     Approximate mode only: for missing or approx_future_shares market caps,
+     the latest FMP value within 7 days before the decision date
+     (mcap_source = fmp_historical).
+  d. Type exclusion
+     type_ok &= not (fmp_is_etf or fmp_is_adr or fmp_is_fund).
+  e. calendar_projection
+     For each event, the earliest calendar date > day0 + 14 days among
+     snapshots with fetched_at <= session_close_utc(observable_date)
+     (projected_source = fmp_calendar_snapshot). Otherwise the own-history
+     projection is kept. PIT by construction: future snapshots cannot
+     influence past decisions (tested by injecting 2099 snapshots).
+  f. Sector
+     auto = FMP sector where present, else SIC (sector_source_used column).
+
+Research features (ai_research/features.py)
+  analyst_eps_surprise      (fmp_eps_actual − fmp_eps_estimated) / price
+  analyst_revenue_surprise  (rev_actual − rev_est) / |rev_est|
+  street_vs_gaap_gap        (fmp_eps_actual − GAAP eps) / price
+  Three seeded hypotheses use them. They go through the standard validation
+  pipeline. The point-in-time caveat on historical consensus is shown in the
+  feature note.
+
+UI
+  * Settings & Data
+      - Credentials: FMP key
+      - Data sources: budget, price source, refresh
+      - "Sources (EDGAR / FMP / CapEdge)" tab: registry, coverage, calls
+        today, snapshot count, Run FMP enrichment
+  * Market & Earnings: "Vendor cross-check (FMP)" tab, the calendar snapshot
+    on the Upcoming tab, and FMP fields in the event inspector.
+  * Strategy Research form: the five vendor switches.
+  * Backtest caveats count FMP-derived market caps, calendar-scheduled exits
+    and vendor-date overrides.
+
+Demo
+  demo/synthetic.py emits FMP-style rows with a separate RNG, so the core
+  synthetic market is unchanged:
+    * consensus ≈ the predictable part of EPS, with street EPS ≈ GAAP plus a
+      small adjustment
+    * calendar snapshots taken 1–3 days after the previous announcement
+    * profiles with FMP-style sector names
+
+Tests (tests/test_fmp.py, 16 tests)
+  * parsers on documented payloads
+  * a mocked session: error message -> exception, key not in the message,
+    budget enforcement and counting
+  * resumable budgeted enrichment across two "days"
+  * the calendar-snapshot PIT rule
+  * the vendor-date override (20:00 New York, earlier only)
+  * the market-cap fallback (missing only, past values only)
+  * future-snapshot injection leaves signals unchanged
+  * demo FMP data reaches the signals and features
+  * the registry
+
+Not yet verified live
+  No FMP key was available while building. The client was exercised against
+  the real server for authentication and error handling. Successful-response
+  parsing is tested against FMP's documented sample payloads. Run the FMP
+  step once with a real key and check the Sources tab.

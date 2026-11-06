@@ -7,8 +7,9 @@ by ``pead_strength``) so the full pipeline has something to find. Backtest
 results on demo data therefore say nothing about real markets – they only
 demonstrate that the machinery works.
 
-The generator emits SEC-shaped JSON payloads (submissions + companyfacts) and
-yfinance-shaped price frames, and pushes them through the *same* parsers,
+The generator emits SEC-shaped JSON payloads (submissions + companyfacts),
+FMP-style vendor rows (consensus estimates, forward-calendar snapshots,
+profiles) and yfinance-shaped price frames, and pushes them through the *same* parsers,
 event builder and feature builder that real data uses. It also embeds edge
 cases: derived Q4 EPS (FY − 9M YTD), restated comparatives, AMC/BMO/intraday
 and weekend filings, 8-K-less filers, a 2-for-1 split, a delisting, a SPAC and
@@ -75,6 +76,9 @@ def generate(spec: DemoSpec) -> dict:
     bench["source"] = "synthetic"
 
     companies, sub_payloads, cf_payloads, price_frames, split_rows = [], [], [], [], []
+    # synthetic FMP-style vendor data uses its own RNG so the core synthetic market is unchanged
+    frng = np.random.default_rng(spec.seed + 1000)
+    fmp_earn, fmp_cal, fmp_prof = [], [], []
     for i in range(spec.n_companies):
         cik = 9_000_000 + i
         ticker = f"DMO{i:03d}"
@@ -123,6 +127,28 @@ def generate(spec: DemoSpec) -> dict:
                 ann_date = ann_date + timedelta(days=(5 - ann_date.weekday()) % 7)  # a Saturday filing
                 t = time(11, 0)
             ann.append(_local_to_utc(ann_date, t))
+        for k, qe in enumerate(q_ends):
+            if special is not None:
+                break
+            a_loc = pd.Timestamp(ann[k]).tz_localize("UTC").tz_convert(NY)
+            if a_loc.date() > end:
+                break
+            # consensus ≈ the predictable part of EPS; street EPS ≈ GAAP + small adjustment
+            est = eps[k] - surprises[k] * eps_noise + frng.normal(0, 0.3 * eps_noise)
+            fmp_earn.append({"symbol": ticker, "date": a_loc.date(), "eps_actual": round(eps[k] + abs(frng.normal(0, 0.02)), 2),
+                             "eps_estimated": round(est, 2), "revenue_actual": np.nan, "revenue_estimated": np.nan,
+                             "report_time": "AMC" if a_loc.hour >= 16 else ("BMO" if a_loc.hour < 9 else None)})
+            # vendors post an (estimated) next date shortly after the previous report → snapshot then (PIT)
+            prev_loc = pd.Timestamp(ann[k - 1]).tz_localize("UTC").tz_convert(NY).date() if k > 0 else None
+            snap = prev_loc + timedelta(days=int(frng.integers(1, 4))) if prev_loc else None
+            if snap is not None and snap >= spec.start:
+                fmp_cal.append({"snapshot_date": snap, "symbol": ticker, "date": a_loc.date(),
+                                "eps_estimated": round(est, 2), "fetched_at": pd.Timestamp(snap) + pd.Timedelta(hours=23)})
+        if special is None:
+            fmp_prof.append({"cik": cik, "fmp_sector": {"Technology": "Technology", "Health Care": "Healthcare",
+                             "Financials": "Financial Services", "Consumer Discretionary": "Consumer Cyclical",
+                             "Consumer Staples": "Consumer Defensive", "Real Estate": "Real Estate"}.get(sector, sector),
+                             "fmp_is_etf": False, "fmp_is_adr": False, "fmp_is_fund": False})
         revenue = [max(1e6, float(np.exp(log_mcap0) * rng.uniform(0.15, 0.4) / 4 * (1 + 0.01 * k + rng.normal(0, 0.05))))
                    for k in range(len(q_ends))]
 
@@ -265,7 +291,8 @@ def generate(spec: DemoSpec) -> dict:
             }}})
     prices = pd.concat(price_frames, ignore_index=True)
     return {"benchmark": bench, "prices": prices, "splits": pd.DataFrame(split_rows), "submissions": sub_payloads,
-            "companyfacts": cf_payloads, "calendar": cal}
+            "companyfacts": cf_payloads, "calendar": cal, "fmp_earnings": pd.DataFrame(fmp_earn),
+            "fmp_calendar": pd.DataFrame(fmp_cal), "fmp_profiles": pd.DataFrame(fmp_prof)}
 
 
 def build_demo_database(db_path: Path, spec: DemoSpec | None = None, overwrite: bool = True) -> dict:
@@ -302,6 +329,17 @@ def build_demo_database(db_path: Path, spec: DemoSpec | None = None, overwrite: 
                 upsert_df(con, "quarterly_financials", qf, ["cik", "metric", "period_end", "accession"])
             if not shares.empty:
                 upsert_df(con, "shares_outstanding", shares, ["cik", "as_of_date", "accession"])
+    with connect(db_path) as con:  # synthetic vendor (FMP-style) data, flowing through the same tables
+        fe = data["fmp_earnings"].copy()
+        if not fe.empty:
+            fe["snapshot_date"] = data["benchmark"]["date"].max()
+            fe["fetched_at"] = pd.Timestamp(fe["snapshot_date"].iloc[0])
+            upsert_df(con, "fmp_earnings", fe, ["symbol", "date", "snapshot_date"])
+        if not data["fmp_calendar"].empty:
+            upsert_df(con, "fmp_earnings_calendar", data["fmp_calendar"], ["snapshot_date", "symbol", "date"])
+        for r in data["fmp_profiles"].itertuples():
+            con.execute("UPDATE companies SET fmp_sector = ?, fmp_is_etf = ?, fmp_is_adr = ?, fmp_is_fund = ? WHERE cik = ?",
+                        [r.fmp_sector, r.fmp_is_etf, r.fmp_is_adr, r.fmp_is_fund, r.cik])
     n_feat = refresh_processed(db_path)
     n_ev = rebuild_earnings_events(db_path, is_demo=True)
     with connect(db_path) as con:

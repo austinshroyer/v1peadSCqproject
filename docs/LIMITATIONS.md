@@ -20,8 +20,13 @@ first-filed EPS (true in the vast majority of cases). Flagged `eps_from_periodic
 **Q4 EPS** is usually only reported as a fiscal-year figure; Q4 is derived as FY − 9M YTD (flagged
 `eps_derived_from_ytd`). EPS is not strictly additive when share counts change, so derived Q4 EPS is approximate.
 
-**No analyst estimates.** SUE uses a seasonal random walk with drift (time-series expectation), not consensus. Analyst
-surprise data is not available for free and is never fabricated.
+**Analyst estimates.** SUE uses a seasonal random walk with drift (time-series expectation). Consensus estimates are
+available only through the optional Financial Modeling Prep integration (CapEdge's data vendor). Their *history* is
+vendor-reconstructed and cannot be verified point-in-time, so consensus surprise is a research feature, not part of the
+base strategy. Forward calendar snapshots are point-in-time from the day they are stored.
+
+**CapEdge** has no public API; its filings data is SEC EDGAR (integrated directly) and its market data is FMP
+(integrated through your own key). FMP's free plan has limited coverage, ~5 years of history and 250 calls/day.
 
 **Market cap.** Computed point-in-time from cover-page shares outstanding (dei) × split-unadjusted price, adjusted for
 splits between the share-count date and the decision date. Events with no prior share count use the earliest
@@ -29,7 +34,8 @@ later-reported count in *approximate* universe mode (flagged), or are excluded i
 
 **Security type** (ADR / SPAC / fund) comes from *current* SEC metadata (SIC code, filer forms), not point-in-time.
 
-**Sectors** are derived from SEC SIC codes (approximate, not GICS).
+**Sectors** are derived from SEC SIC codes (approximate, not GICS), or from FMP profiles when available
+(`sector_source = auto`). Both are current classifications, not point-in-time.
 
 **Spreads** are Corwin–Schultz high/low estimates (no free quote data). Missing estimates use the explicit
 `default_spread_bps` assumption and fills are tagged `spread_source = assumed`.

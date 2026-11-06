@@ -209,6 +209,32 @@ def f_reaction_intraday_drift(ctx):
     return pd.Series(c / o - 1, index=p.index).clip(-0.5, 0.5)
 
 
+def _vendor(ctx) -> pd.DataFrame:
+    e = ctx.events.set_index("event_id")
+    for c in ("fmp_eps_actual", "fmp_eps_estimated", "fmp_revenue_actual", "fmp_revenue_estimated"):
+        if c not in e:
+            e[c] = np.nan
+    return e
+
+
+def f_analyst_eps_surprise(ctx):
+    """(vendor EPS actual − consensus estimate) / price at the decision close."""
+    e = _vendor(ctx)
+    return ((e["fmp_eps_actual"] - e["fmp_eps_estimated"]) / e["price"].where(e["price"] > 0)).clip(-1, 1)
+
+
+def f_analyst_revenue_surprise(ctx):
+    e = _vendor(ctx)
+    est = e["fmp_revenue_estimated"].where(e["fmp_revenue_estimated"].abs() > 0)
+    return ((e["fmp_revenue_actual"] - est) / est.abs()).clip(-1, 1)
+
+
+def f_street_vs_gaap_gap(ctx):
+    """Vendor ('street', often adjusted) EPS minus SEC GAAP EPS, scaled by price."""
+    e = _vendor(ctx)
+    return ((e["fmp_eps_actual"] - e["eps"]) / e["price"].where(e["price"] > 0)).clip(-1, 1)
+
+
 def _text_col(col):
     def fn(ctx):
         with connect(ctx.db_path, read_only=True) as con:
@@ -244,6 +270,15 @@ FEATURES: dict[str, FeatureSpec] = {
                                   _text_col("guidance_score")),
     "uncertainty_language": FeatureSpec("uncertainty_language", "Uncertainty word share", True,
                                         "Requires downloaded press releases.", _text_col("uncertainty")),
+    "analyst_eps_surprise": FeatureSpec("analyst_eps_surprise", "EPS surprise vs consensus (FMP)", True,
+                                        "Requires FMP data (FMP_API_KEY). Consensus is vendor-reported; history fetched "
+                                        "after the fact cannot be verified point-in-time – forward snapshots can.",
+                                        f_analyst_eps_surprise),
+    "analyst_revenue_surprise": FeatureSpec("analyst_revenue_surprise", "Revenue surprise vs consensus (FMP)", True,
+                                            "Requires FMP data. Same point-in-time caveat as the EPS consensus.",
+                                            f_analyst_revenue_surprise),
+    "street_vs_gaap_gap": FeatureSpec("street_vs_gaap_gap", "Vendor EPS − GAAP EPS", True,
+                                      "Requires FMP data. Measures adjusted-vs-GAAP earnings gaps.", f_street_vs_gaap_gap),
     "sue_x_institutional": FeatureSpec("sue_x_institutional", "SUE × institutional ownership", False,
                                        "NOT IMPLEMENTABLE: no free point-in-time institutional ownership data is "
                                        "collected (13F parsing is a future module). Not fabricated.", None),

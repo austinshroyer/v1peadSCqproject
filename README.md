@@ -2,7 +2,9 @@
 
 A local-first quantitative research, backtesting and paper-trading system for **Post-Earnings Announcement Drift
 (PEAD) in US small-cap equities**. It runs on your Mac with free data (SEC EDGAR and Yahoo Finance) and a single
-DuckDB file, and covers the whole loop from raw filings to a monitored paper portfolio:
+DuckDB file. It can optionally add **CapEdge's data** through Financial Modeling Prep, CapEdge's market-data
+vendor ([details](#capedge--financial-modeling-prep)). It covers the whole loop from raw filings to a monitored
+paper portfolio:
 
 ```
 SEC EDGAR + Yahoo  →  DuckDB (raw → processed)  →  point-in-time earnings events
@@ -29,16 +31,17 @@ SEC EDGAR + Yahoo  →  DuckDB (raw → processed)  →  point-in-time earnings 
 8. [Paper trading](#paper-trading)
 9. [Risk management](#risk-management)
 10. [AI Research Lab](#ai-research-lab)
-11. [Automation and scheduling](#automation-and-scheduling)
-12. [The dashboard, page by page](#the-dashboard-page-by-page)
-13. [Strategy methodology](#strategy-methodology)
-14. [Point-in-time integrity](#point-in-time-integrity)
-15. [Data limitations](#data-limitations)
-16. [Testing](#testing)
-17. [Command reference](#command-reference)
-18. [Project layout](#project-layout)
-19. [Incomplete features and recommended next steps](#incomplete-features-and-recommended-next-steps)
-20. [Troubleshooting](#troubleshooting)
+11. [CapEdge / Financial Modeling Prep](#capedge--financial-modeling-prep)
+12. [Automation and scheduling](#automation-and-scheduling)
+13. [The dashboard, page by page](#the-dashboard-page-by-page)
+14. [Strategy methodology](#strategy-methodology)
+15. [Point-in-time integrity](#point-in-time-integrity)
+16. [Data limitations](#data-limitations)
+17. [Testing](#testing)
+18. [Command reference](#command-reference)
+19. [Project layout](#project-layout)
+20. [Incomplete features and recommended next steps](#incomplete-features-and-recommended-next-steps)
+21. [Troubleshooting](#troubleshooting)
 
 ---
 
@@ -77,8 +80,9 @@ To use real data, open **Settings & Data → Credentials**, enter an SEC User-Ag
 | **D. Portfolio & risk** | Model target portfolio, drawdown-based size reduction and entry stop, 6-month-Sharpe pause, reconciliation halt, concentration, sector, exposure and volatility monitoring, every risk event logged with an explanation |
 | **E. Paper trading** | Persistent DuckDB account, start/pause/resume/reset, simulated fills, catch-up after missed runs, exactly-once processing, ledger reconciliation, performance vs IWM. It uses **the same code as the backtester**, and a test asserts the two produce identical trades. |
 | **F. AI research** | Hypothesis registry seeded with the plan's 15 feature families, 13 implemented point-in-time features (2 honestly marked unavailable), an 8-stage validation pipeline with a one-shot 2-year holdout, an append-only hash-chained experiment ledger, a lifecycle that requires human approval, and optional Claude-assisted generation and critique |
+| **Vendor data** | Optional CapEdge/FMP source: consensus EPS and revenue surprise features, an EDGAR-vs-vendor date cross-check, forward-calendar snapshots for point-in-time exits, FMP sectors and ETF/ADR/fund flags, market-cap fallback, FMP prices with Yahoo fallback, and a delisted list. Budgeted for the free plan and resumable |
 | **UI** | 8-page Streamlit research terminal with a dark theme by default and Plotly charts |
-| **Ops** | `python run.py …` CLI, launchd/cron installer, lock file, step-level pipeline log, CI workflow, 61 automated tests |
+| **Ops** | `python run.py …` CLI, launchd/cron installer, lock file, step-level pipeline log, CI workflow, 77 automated tests |
 
 ---
 
@@ -108,6 +112,7 @@ for future ML-based signal combination, and nothing imports it at runtime.
 | Variable | Required | Purpose |
 |---|---|---|
 | `SEC_USER_AGENT` | for real data | SEC fair-access policy: a name plus contact email, e.g. `Jane Doe jane@domain.com` |
+| `FMP_API_KEY` | optional | Financial Modeling Prep (CapEdge's data vendor): consensus estimates, forward earnings calendar, sectors, ETF/ADR/fund flags, market-cap history, optional prices |
 | `ANTHROPIC_API_KEY` | optional | enables LLM hypothesis generation and critique in the AI Research Lab |
 | `PEAD_LLM_MODEL` | optional | defaults to `claude-opus-5-5` |
 | `PEAD_DATA_DIR`, `PEAD_DB_PATH`, `PEAD_DEMO_DB_PATH` | optional | relocate data and databases |
@@ -298,13 +303,73 @@ The AI layer is a **skeptical research assistant**. It does not deploy strategie
 
 ---
 
+## CapEdge / Financial Modeling Prep
+
+[CapEdge](https://capedge.com) is a free web app for SEC filings, institutional holdings and company financials.
+**It has no public API.** According to its
+[data-sources page](https://help.capedge.com/capedge-data-sources/), its filings data comes from SEC EDGAR and its
+market data from **Financial Modeling Prep (FMP)**. This system already reads EDGAR directly, so CapEdge support means
+integrating FMP through your own API key. Scraping CapEdge's website is deliberately avoided.
+
+**Setup:** get a free key at <https://site.financialmodelingprep.com> (250 calls/day). Add it on **Settings & Data →
+Credentials** or as `FMP_API_KEY` in `.env`. Budget and price-source options are under **Settings & Data → Data
+sources**, and status is on the **Sources (EDGAR / FMP / CapEdge)** tab.
+
+What FMP adds, and how each piece is kept point-in-time:
+
+| Data | Endpoint | Used for | Point-in-time treatment |
+|---|---|---|---|
+| Earnings history with consensus estimates | `/stable/earnings` | analyst EPS and revenue surprise; street-vs-GAAP gap (AI Lab features); EDGAR-vs-vendor date cross-check | every fetch is kept as a dated snapshot; historical consensus is vendor-reconstructed, so it is a **research feature only**, flagged |
+| Forward earnings calendar | `/stable/earnings-calendar` (one call covers every ticker for 90 days) | pre-earnings exit date | a snapshot is used only if it was **fetched before the decision close**; a test injects future snapshots and asserts signals are unchanged |
+| Company profile | `/stable/profile` | sector (`sector_source = auto`), ETF/ADR/fund exclusions | current-state, like the SEC metadata (disclosed) |
+| Historical market cap | `/stable/historical-market-capitalization` | fallback when no SEC share count exists | approximate universe mode only; flagged `fmp_historical` |
+| Prices and splits | `/stable/historical-price-eod/full`, `/dividend-adjusted`, `/splits` | alternative price source (`price_source = fmp`) | same feature pipeline; anything FMP cannot serve falls back to Yahoo |
+| Delisted companies | `/stable/delisted-companies` | survivorship diagnostics | informational |
+| Announcement dates | `/stable/earnings` | **opt-in** override when the vendor date is earlier than EDGAR's | set to the end of the vendor date (20:00 New York), which is conservative because FMP gives no reliable time of day |
+
+**Budget and resumption.** Calls are counted per day in `api_usage`. A run stops cleanly at
+`fmp_daily_call_budget` (default 240) and continues the next day with the companies it has not yet enriched or that
+are stale. Each run uses one call for the calendar, about 5 calls weekly for the delisted list, and 3 calls per
+company for earnings, profile and market cap. FMP prices cost 2–3 more calls per ticker per update; a paid plan is
+recommended for that.
+
+**Strategy switches** (Strategy Research → Configure, all part of the signal hash):
+
+| Switch | Default |
+|---|---|
+| `sector_source` (auto / sec_sic / fmp) | auto |
+| `exclude_fmp_flagged_types` | on |
+| `use_fmp_calendar` | on |
+| `mcap_fallback_fmp` | on |
+| `use_fmp_announcement_dates` | off |
+
+With no FMP data, every switch is a no-op, and results are identical to a system without FMP.
+
+**Where it shows up:**
+- Market & Earnings → **Vendor cross-check (FMP)**: date agreement, a breakdown by EDGAR classification, and SUE vs
+  consensus surprise.
+- The Upcoming tab shows the latest calendar snapshot.
+- The event inspector shows the FMP fields.
+- Backtest caveats count every FMP-derived input.
+- Demo mode includes synthetic FMP-style rows, so all of this can be explored without a key.
+
+**FMP limitations:**
+- The free plan has limited coverage and about 5 years of history.
+- Historical consensus estimates and market caps cannot be verified point-in-time.
+- The `includeReportTimes` field names are not documented, so the collector detects them by pattern and stores raw
+  values.
+- FMP's terms require a licence to redistribute or publicly display its data. This app is for local use.
+
+---
+
 ## Automation and scheduling
 
 ```bash
 python run.py daily
 ```
 
-The steps are `sec → prices → features → events → validate → signals → universe → paper`. Each step is logged to
+The steps are `sec → fmp → prices → features → events → validate → signals → universe → paper`. The `fmp` step
+is skipped unless an FMP key is set. Each step is logged to
 `pipeline_runs`, and a failing step does not abort the independent steps after it. New filings are detected from
 EDGAR's daily form index, so only companies with new 8-K, 10-Q or 10-K filings are re-downloaded. A lock file stops
 overlapping runs. Re-runs and missed days are safe.
@@ -473,7 +538,8 @@ Full list: [docs/LIMITATIONS.md](docs/LIMITATIONS.md), also shown in the app. Th
 - **History.** Small-cap XBRL starts around 2011, so usable SUE starts around 2013–2014. The 2005 research target is
   not reachable with free data.
 - **EPS for 8-K-dated events** comes from the first-filed 10-Q/10-K (flagged). **Q4 EPS** is derived as FY − 9M.
-- **No analyst consensus, institutional ownership or short interest.** These are not fabricated.
+- **No institutional ownership or short interest.** These are not fabricated. **Analyst consensus** is available only
+  through the optional FMP integration, and its history is vendor-reconstructed.
 - **Security type and sector** are current, not point-in-time. Sectors are SIC-derived.
 - **Spreads** are estimates. **Next-earnings dates** are projected.
 
@@ -485,7 +551,7 @@ Full list: [docs/LIMITATIONS.md](docs/LIMITATIONS.md), also shown in the app. Th
 python run.py test
 ```
 
-61 tests, no network, about 75 seconds. They cover:
+77 tests, no network, about 90 seconds. They cover:
 
 - SUE arithmetic, history requirements, the zero-dispersion floor, and exclusion of the current quarter.
 - XBRL quarterisation (derived Q4, and no use of YTD values filed later).
@@ -502,6 +568,9 @@ python run.py test
 - Paper idempotency, reconciliation, paper == backtest, and a mismatch halting paper trading.
 - Walk-forward separation, ledger tamper detection, the human-approval gate, and refusal of unavailable features.
 - Every dashboard page rendering.
+- FMP: parsers against documented payloads, a mocked HTTP client (error messages, call budget, key never leaked),
+  resumable budgeted enrichment, calendar-snapshot point-in-time rules (including a future-snapshot injection),
+  the vendor-date override, the market-cap fallback, and the source registry.
 
 The fixture is a deterministic 70-company synthetic database built through the real ingestion code.
 
@@ -529,7 +598,8 @@ The fixture is a deterministic 70-company synthetic database built through the r
 ```
 run.py                     CLI entry point
 config/settings.py         StrategyConfig + AppSettings (.env, app_settings.json)
-collectors/                SEC client (rate limit, retries, raw cache), SEC parsers, Yahoo prices, benchmarks
+collectors/                SEC client (rate limit, retries, raw cache), SEC parsers, Yahoo prices, benchmarks,
+                           FMP client + collector (CapEdge's vendor), data-source registry (sources.py)
 core/                      database+migrations, calendar/timing, earnings (XBRL → quarters → events, SUE),
                            features (DuckDB SQL), signals, universe, market panel, portfolio sizing, risk,
                            simulation (shared strategy + execution + accounting), validation checks, logging
@@ -558,7 +628,8 @@ What the MVP deliberately leaves for later:
    or reconstruct delistings from EDGAR (Form 25, 15-12B) plus archived prices.
 2. **Announcement timestamps.** Parse press-release wire times, or ingest a vendor earnings calendar with BMO/AMC
    flags. Use scheduled dates for the pre-earnings exit instead of projections.
-3. **Analyst consensus** (SUE vs consensus) from a vendor.
+3. **Point-in-time consensus history.** FMP consensus is integrated, but historical values are vendor-reconstructed.
+   Daily snapshots collected from now on will become a true point-in-time estimate history.
 4. **13F institutional ownership** parsing (enables the SUE × IO hypothesis) and **short interest** (FINRA
    bi-monthly files).
 5. **Statistics:** Newey–West or HAC errors in Fama–MacBeth, combinatorial purged CV (CPCV), bootstrap confidence
@@ -585,4 +656,6 @@ What the MVP deliberately leaves for later:
 | Yahoo "possibly delisted" for a ticker | Yahoo has no data for it; it is counted as a failed download and flagged by the `stale_prices` check |
 | Walk-forward is slow | reduce the grid or the training years; it runs about (grid size × years) backtests |
 | LightGBM import error on macOS | `brew install libomp` (optional; the MVP does not use LightGBM) |
+| `FMP refused … (HTTP 401/402/403)` | invalid key, or the endpoint or symbol is outside your plan; the company is skipped and retried after `fmp_refresh_days` |
+| `FMP daily call budget … reached` | expected on the free plan; the next run continues where it stopped |
 | Wrong data showing | check the sidebar **Data source** toggle (DEMO vs REAL) |

@@ -61,6 +61,13 @@ class StrategyConfig:
     min_adv_dollars: float = 500_000.0
     universe_mode: str = "approximate"  # strict | approximate
 
+    # --- vendor data (Financial Modeling Prep, CapEdge's market-data vendor) ---
+    sector_source: str = "auto"  # auto (FMP if present, else SEC SIC) | sec_sic | fmp
+    exclude_fmp_flagged_types: bool = True  # also exclude names FMP flags as ETF / ADR / fund
+    use_fmp_calendar: bool = True  # forward-calendar snapshots (PIT) for the pre-earnings exit
+    mcap_fallback_fmp: bool = True  # approximate mode: FMP historical market cap before later share counts
+    use_fmp_announcement_dates: bool = False  # opt-in: earlier vendor date (end of day) overrides EDGAR time
+
     # --- timing ------------------------------------------------------------
     holding_days: int = 60  # trading days after entry
     exit_before_next_earnings: bool = True
@@ -113,7 +120,8 @@ class StrategyConfig:
             "signal_mode", "sue_weight", "ear_weight", "standardization_window_days",
             "min_window_obs", "winsor_lower", "winsor_upper", "min_eps_observations",
             "sue_lookback_quarters", "sue_sigma_floor", "ear_benchmark", "min_market_cap",
-            "max_market_cap", "min_price", "min_adv_dollars", "universe_mode",
+            "max_market_cap", "min_price", "min_adv_dollars", "universe_mode", "sector_source",
+            "exclude_fmp_flagged_types", "use_fmp_calendar", "mcap_fallback_fmp", "use_fmp_announcement_dates",
         ]
         d = {k: getattr(self, k) for k in keys}
         return hashlib.sha256(json.dumps(d, sort_keys=True).encode()).hexdigest()[:16]
@@ -137,6 +145,8 @@ class StrategyConfig:
             errs.append("entry_percentile must be in (0, 1)")
         if self.min_market_cap >= self.max_market_cap:
             errs.append("min_market_cap must be < max_market_cap")
+        if self.sector_source not in ("auto", "sec_sic", "fmp"):
+            errs.append("sector_source must be auto, sec_sic or fmp")
         if self.universe_mode not in ("strict", "approximate"):
             errs.append("universe_mode must be strict or approximate")
         if self.max_holdings < 1 or self.target_holdings < 1:
@@ -158,6 +168,7 @@ class AppSettings:
     demo_db_path: Path | None = None
     sec_user_agent: str = field(default_factory=lambda: os.getenv("SEC_USER_AGENT", "").strip())
     anthropic_api_key_set: bool = field(default_factory=lambda: bool(os.getenv("ANTHROPIC_API_KEY")))
+    fmp_api_key_set: bool = field(default_factory=lambda: bool(os.getenv("FMP_API_KEY")))
     llm_model: str = field(default_factory=lambda: os.getenv("PEAD_LLM_MODEL", "claude-opus-5-5"))
     log_level: str = field(default_factory=lambda: os.getenv("PEAD_LOG_LEVEL", "INFO"))
 
@@ -171,6 +182,12 @@ class AppSettings:
     sec_requests_per_second: float = 8.0
     companyfacts_refresh_days: int = 7
     fetch_press_release_text: bool = False
+    fmp_enabled: bool = True  # used only when FMP_API_KEY is set
+    fmp_daily_call_budget: int = 240  # free plan = 250/day; raise for paid plans
+    fmp_calls_per_minute: int = 250
+    fmp_refresh_days: int = 7
+    fmp_fetch_delisted: bool = True
+    price_source: str = "yahoo"  # yahoo | fmp
     schedule_time_local: str = "18:30"  # after US close; used by scripts/install_schedule.sh
     paper_account_id: str = "default"
     initial_capital: float = 1_000_000.0
@@ -198,6 +215,9 @@ class AppSettings:
     def log_dir(self) -> Path:
         return PROJECT_ROOT / "logs"
 
+    def fmp_active(self) -> bool:
+        return bool(self.fmp_enabled and os.getenv("FMP_API_KEY"))
+
     def sec_user_agent_valid(self) -> bool:
         ua = self.sec_user_agent
         return bool(ua) and "@" in ua and "example.com" not in ua.lower()
@@ -206,7 +226,8 @@ class AppSettings:
         "benchmark", "extra_benchmarks", "price_history_start", "max_companies",
         "candidate_mcap_buffer", "seed_tickers", "sec_requests_per_second",
         "companyfacts_refresh_days", "fetch_press_release_text", "schedule_time_local",
-        "paper_account_id", "initial_capital", "default_spread_bps", "impact_k",
+        "paper_account_id", "initial_capital", "default_spread_bps", "impact_k", "fmp_enabled",
+        "fmp_daily_call_budget", "fmp_calls_per_minute", "fmp_refresh_days", "fmp_fetch_delisted", "price_source",
     )
 
     def persisted_dict(self) -> dict[str, Any]:

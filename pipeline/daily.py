@@ -3,6 +3,8 @@
 Daily workflow (each step logged to ``pipeline_runs``; a failing step does not
 abort independent later steps):
 
+  0. (fmp)        – optional: Financial Modeling Prep (CapEdge's vendor) forward
+                    calendar snapshot, delisted list, estimates/profiles/market cap
   1. sec          – detect CIKs with new 8-K/10-Q/10-K filings (EDGAR daily
                     index) and refresh their submissions + company facts
   2. prices       – incremental price + benchmark update
@@ -101,6 +103,81 @@ class StepRunner:
 
 
 # --------------------------------------------------------------------------
+# Financial Modeling Prep (CapEdge's market-data vendor)
+# --------------------------------------------------------------------------
+def fmp_step(settings: AppSettings, db: Path, progress: Progress = None) -> dict:
+    """Calendar snapshot (1 call) → delisted list (weekly) → budgeted per-company enrichment."""
+    if not settings.fmp_active():
+        return {"skipped": "FMP not configured (set FMP_API_KEY) or disabled"}
+    from collectors.fmp_client import FMPAccessError, FMPBudgetExceeded, FMPClient
+    from collectors.fmp_collector import FMPCollector
+
+    client = FMPClient(os.environ["FMP_API_KEY"], settings.raw_dir, db, settings.fmp_daily_call_budget,
+                       settings.fmp_calls_per_minute)
+    col = FMPCollector(db, client)
+    out: dict = {"budget_remaining_start": client.remaining_budget()}
+    try:
+        out["calendar_rows"] = col.fetch_calendar()
+    except FMPBudgetExceeded:
+        out["budget_exhausted"] = True
+        return out
+    except FMPAccessError as e:
+        out["calendar_error"] = str(e)[:300]
+    if settings.fmp_fetch_delisted:
+        with connect(db, read_only=True) as con:
+            last = get_meta(con, "last_fmp_delisted")
+        if not last or pd.Timestamp(last) < pd.Timestamp.now() - pd.Timedelta(days=7):
+            try:
+                out["delisted_rows"] = col.fetch_delisted(max_pages=5)
+                with connect(db) as con:
+                    set_meta(con, "last_fmp_delisted", _now().isoformat())
+            except FMPBudgetExceeded:
+                out["budget_exhausted"] = True
+                return out
+            except FMPAccessError as e:
+                out["delisted_error"] = str(e)[:300]
+    with connect(db, read_only=True) as con:
+        comp = con.execute("SELECT cik, ticker, fmp_fetched_at FROM companies WHERE is_candidate").df()
+    out["enrich"] = col.enrich(comp, settings.fmp_refresh_days, with_prices=False,
+                               price_start=pd.Timestamp(settings.price_history_start).date(),
+                               progress_cb=(lambda f: progress(f"FMP enrichment {f:.0%}", 0.2)) if progress else None)
+    out["budget_remaining_end"] = client.remaining_budget()
+    with connect(db) as con:
+        set_meta(con, "last_fmp_update", _now().isoformat())
+    return out
+
+
+def update_prices(settings: AppSettings, db: Path, tickers: list[str], progress_cb=None) -> dict:
+    """Prices from the configured source; FMP falls back to Yahoo for anything it cannot serve."""
+    pc = PriceCollector(db, settings.raw_dir)
+    if settings.price_source != "fmp" or not settings.fmp_active():
+        return {"source": "yahoo", **pc.update(tickers, settings.price_history_start, progress_cb=progress_cb)}
+    from collectors.fmp_client import FMPAccessError, FMPBudgetExceeded, FMPClient
+    from collectors.fmp_collector import FMPCollector
+
+    col = FMPCollector(db, FMPClient(os.environ["FMP_API_KEY"], settings.raw_dir, db, settings.fmp_daily_call_budget,
+                                     settings.fmp_calls_per_minute))
+    last = pc.last_dates()
+    done, fallback = 0, []
+    for i, t in enumerate(tickers):
+        start = (last[t] - timedelta(days=5)) if t in last else pd.Timestamp(settings.price_history_start).date()
+        try:
+            if col.fetch_prices(t, start) > 0:
+                done += 1
+            else:
+                fallback.append(t)
+        except FMPBudgetExceeded:
+            fallback.extend(tickers[i:])
+            break
+        except FMPAccessError:
+            fallback.append(t)
+        if progress_cb:
+            progress_cb(i + 1, len(tickers))
+    yahoo = pc.update(fallback, settings.price_history_start) if fallback else {}
+    return {"source": "fmp", "fmp_tickers": done, "yahoo_fallback": len(fallback), "yahoo": yahoo}
+
+
+# --------------------------------------------------------------------------
 # Candidate screen + initial collection
 # --------------------------------------------------------------------------
 def screen_candidates(settings: AppSettings, sec: SECCollector, pc: PriceCollector, cfg: StrategyConfig,
@@ -182,8 +259,9 @@ def initial_collect(settings: AppSettings | None = None, progress: Progress = No
         sr.run("benchmarks", lambda: update_benchmarks(settings.db_path, settings.raw_dir,
                                                        [settings.benchmark] + list(settings.extra_benchmarks),
                                                        settings.price_history_start), 0.6)
-        sr.run("prices", lambda: pc.update(candidate_tickers(settings.db_path), settings.price_history_start,
-                                           progress_cb=lambda d, n: progress and progress(f"prices {d}/{n}", 0.62 + 0.25 * d / max(n, 1))), 0.62)
+        sr.run("fmp", lambda: fmp_step(settings, settings.db_path, progress), 0.58)
+        sr.run("prices", lambda: update_prices(settings, settings.db_path, candidate_tickers(settings.db_path),
+                                               progress_cb=lambda d, n: progress and progress(f"prices {d}/{n}", 0.62 + 0.25 * d / max(n, 1))), 0.62)
         sr.run("features", lambda: refresh_processed(settings.db_path), 0.88)
         sr.run("events", lambda: rebuild_earnings_events(settings.db_path), 0.92)
         sr.run("validate", lambda: [r.__dict__ for r in run_all_checks(settings.db_path) if r.n_issues], 0.95)
@@ -277,12 +355,13 @@ def run_daily(settings: AppSettings | None = None, progress: Progress = None, de
                     set_meta(con, "last_sec_update", date.today().isoformat())
                 return {"new_filers": len(new), "refetched": len(todo), **res}
             sr.run("sec", sec_step, 0.05)
+        if not demo and on("fmp"):
+            sr.run("fmp", lambda: fmp_step(settings, db), 0.2)
         if not demo and on("prices"):
             def price_step():
-                pc = PriceCollector(db, settings.raw_dir)
                 b = update_benchmarks(db, settings.raw_dir, [settings.benchmark] + list(settings.extra_benchmarks),
                                       settings.price_history_start)
-                p = pc.update(candidate_tickers(db), settings.price_history_start)
+                p = update_prices(settings, db, candidate_tickers(db))
                 with connect(db) as con:
                     set_meta(con, "last_price_update", _now().isoformat())
                 return {"benchmarks": b, "prices": p}

@@ -222,6 +222,41 @@ CREATE TABLE IF NOT EXISTS press_release_text (
     tone DOUBLE, uncertainty DOUBLE, guidance_score DOUBLE, text_excerpt VARCHAR);
 """,
     ),
+    (
+        2,
+        "Financial Modeling Prep (CapEdge vendor) source tables",
+        r"""
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS fmp_sector VARCHAR;
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS fmp_industry VARCHAR;
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS fmp_is_etf BOOLEAN;
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS fmp_is_adr BOOLEAN;
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS fmp_is_fund BOOLEAN;
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS fmp_is_active BOOLEAN;
+ALTER TABLE companies ADD COLUMN IF NOT EXISTS fmp_fetched_at TIMESTAMP;
+
+-- per-symbol earnings history incl. consensus estimates; every fetch is kept as a snapshot
+CREATE TABLE IF NOT EXISTS fmp_earnings (
+    symbol VARCHAR, date DATE, snapshot_date DATE, eps_actual DOUBLE, eps_estimated DOUBLE,
+    revenue_actual DOUBLE, revenue_estimated DOUBLE, last_updated DATE, report_time VARCHAR,
+    fiscal_period VARCHAR, confirmed VARCHAR, fetched_at TIMESTAMP,
+    PRIMARY KEY (symbol, date, snapshot_date));
+
+-- forward earnings calendar snapshots (point-in-time from the snapshot time onwards)
+CREATE TABLE IF NOT EXISTS fmp_earnings_calendar (
+    snapshot_date DATE, symbol VARCHAR, date DATE, eps_estimated DOUBLE, revenue_estimated DOUBLE,
+    last_updated DATE, report_time VARCHAR, fiscal_period VARCHAR, confirmed VARCHAR, fetched_at TIMESTAMP,
+    PRIMARY KEY (snapshot_date, symbol, date));
+
+CREATE TABLE IF NOT EXISTS fmp_market_cap (
+    symbol VARCHAR, date DATE, market_cap DOUBLE, fetched_at TIMESTAMP, PRIMARY KEY (symbol, date));
+
+CREATE TABLE IF NOT EXISTS fmp_delisted (
+    symbol VARCHAR PRIMARY KEY, company_name VARCHAR, exchange VARCHAR, ipo_date DATE, delisted_date DATE,
+    fetched_at TIMESTAMP);
+
+CREATE TABLE IF NOT EXISTS api_usage (source VARCHAR, day DATE, calls INTEGER, PRIMARY KEY (source, day));
+""",
+    ),
 ]
 
 CORE_TABLES = [

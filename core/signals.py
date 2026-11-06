@@ -32,16 +32,19 @@ import numpy as np
 import pandas as pd
 
 from config.settings import StrategyConfig
-from core.calendar import TradingCalendar, signal_timeline
+from core.calendar import TradingCalendar, session_close_utc, signal_timeline
 from core.database import connect, upsert_df
 from core.earnings import compute_sue, quarter_number
 from core.logging_utils import get_logger
 from core.universe import attach_pit_market_cap, universe_flags
+from core.vendor_data import (apply_vendor_dates, calendar_projection, load_vendor, match_vendor_earnings,
+                              mcap_fallback)
 
 log = get_logger(__name__)
 
 BASE_KEYS = ["signal_mode", "min_eps_observations", "sue_lookback_quarters", "sue_sigma_floor", "ear_benchmark",
-             "universe_mode", "bmo_same_day_entry"]
+             "universe_mode", "bmo_same_day_entry", "sector_source", "exclude_fmp_flagged_types",
+             "use_fmp_calendar", "mcap_fallback_fmp", "use_fmp_announcement_dates"]
 
 
 def base_hash(cfg: StrategyConfig) -> str:
@@ -80,7 +83,8 @@ def compute_event_base(db_path: Path, cfg: StrategyConfig, cal: TradingCalendar 
     cal = cal or load_calendar(db_path, cfg.ear_benchmark)
     with connect(db_path, read_only=True) as con:
         ev = con.execute("""
-            SELECT e.*, c.sector, c.is_adr, c.is_spac, c.is_fund, c.files_10q, c.exclusion_reason AS type_exclusion
+            SELECT e.*, c.sector AS sic_sector, c.is_adr, c.is_spac, c.is_fund, c.files_10q,
+                   c.exclusion_reason AS type_exclusion, c.fmp_sector, c.fmp_is_etf, c.fmp_is_adr, c.fmp_is_fund
             FROM earnings_events e LEFT JOIN companies c USING (cik)
             WHERE e.ticker IS NOT NULL AND e.eps IS NOT NULL
         """).df()
@@ -95,6 +99,12 @@ def compute_event_base(db_path: Path, cfg: StrategyConfig, cal: TradingCalendar 
         """).df()
         bret = _benchmark_returns(con, cfg.ear_benchmark)
         shares = con.execute("SELECT * FROM shares_outstanding").df()
+        vendor = load_vendor(con)
+
+    # ---- vendor (FMP) earnings match: cross-check + optional earlier date --
+    ev = match_vendor_earnings(ev, vendor["earnings"])
+    if cfg.use_fmp_announcement_dates:
+        ev = apply_vendor_dates(ev)
 
     # ---- SUE (sweep line per company) ---------------------------------
     sue_rows = []
@@ -182,11 +192,31 @@ def compute_event_base(db_path: Path, cfg: StrategyConfig, cal: TradingCalendar 
                                shares, ev[["event_id", "raw_close"]], splits, cfg.universe_mode)
     ev = ev.merge(mc[["event_id", "market_cap", "mcap_source", "shares_adj"]], on="event_id", how="left")
     ev["price"] = ev["raw_close"]
+    if cfg.universe_mode == "approximate" and cfg.mcap_fallback_fmp:
+        ev = mcap_fallback(ev, vendor["mcap"])
     ev["type_ok"] = (~ev["is_adr"].fillna(False).astype(bool)) & (~ev["is_spac"].fillna(False).astype(bool)) \
         & (~ev["is_fund"].fillna(False).astype(bool)) & ev["files_10q"].fillna(True).astype(bool)
+    if cfg.exclude_fmp_flagged_types:
+        ev["type_ok"] &= ~(ev["fmp_is_etf"].fillna(False).astype(bool) | ev["fmp_is_adr"].fillna(False).astype(bool)
+                           | ev["fmp_is_fund"].fillna(False).astype(bool))
 
-    # ---- projected next announcement (PIT: from past announcement dates) ---
+    # ---- projected next announcement ---------------------------------------
+    # own history (PIT), then forward-calendar snapshots taken before the decision close
     ev = _project_next_earnings(ev, cal)
+    if cfg.use_fmp_calendar:
+        ev = calendar_projection(ev, vendor["calendar"], session_close_utc)
+    else:
+        ev["projected_source"] = "own_history"
+
+    # ---- sector -------------------------------------------------------------
+    if cfg.sector_source == "fmp":
+        ev["sector"], ev["sector_source_used"] = ev["fmp_sector"], "fmp"
+    elif cfg.sector_source == "sec_sic":
+        ev["sector"], ev["sector_source_used"] = ev["sic_sector"], "sec_sic"
+    else:
+        has = ev["fmp_sector"].notna()
+        ev["sector"] = ev["fmp_sector"].where(has, ev["sic_sector"])
+        ev["sector_source_used"] = np.where(has, "fmp", "sec_sic")
     ev["sector"] = ev["sector"].fillna("Unknown")
     return ev.reset_index(drop=True)
 

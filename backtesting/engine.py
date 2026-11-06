@@ -64,6 +64,17 @@ def data_caveats(db_path: Path, signals: pd.DataFrame | None = None) -> tuple[st
         if approx.any():
             cav.append(f"{int(approx.sum())} qualifying events used a later-reported share count for market cap "
                        "(approximate universe mode).")
+        if "mcap_source" in signals:
+            n = int(((signals["mcap_source"] == "fmp_historical") & signals["in_universe"]).sum())
+            if n:
+                cav.append(f"{n} qualifying events used FMP historical market cap (vendor-reconstructed, approximate).")
+        if "projected_source" in signals:
+            n = int((signals["projected_source"] == "fmp_calendar_snapshot").sum())
+            if n:
+                cav.append(f"{n} events scheduled their pre-earnings exit from FMP forward-calendar snapshots taken "
+                           "before the decision (point-in-time).")
+        if "data_flags" in signals and signals["data_flags"].fillna("").str.contains("announce_date_from_fmp").any():
+            cav.append("Some announcement times were moved earlier using FMP vendor dates (opt-in setting).")
         if "data_flags" in signals:
             n = signals["data_flags"].fillna("").str.contains("eps_from_periodic_report").sum()
             if n:

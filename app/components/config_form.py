@@ -34,6 +34,18 @@ def strategy_form(cfg: StrategyConfig, key: str = "cfgform") -> StrategyConfig |
                           help="strict: exclude events without a point-in-time share count. approximate: fall back "
                                "to the earliest later-reported share count (flagged).")
 
+        st.markdown("**Vendor data – Financial Modeling Prep (CapEdge's data vendor; used only if collected)**")
+        c1, c2, c3, c4, c5 = st.columns(5)
+        ss_opts = ["auto", "sec_sic", "fmp"]
+        secsrc = c1.selectbox("Sector source", ss_opts, index=ss_opts.index(cfg.sector_source),
+                              help="auto = FMP sector when available, else SEC SIC-derived")
+        exfmp = c2.checkbox("Exclude FMP ETF/ADR/fund flags", cfg.exclude_fmp_flagged_types)
+        ucal = c3.checkbox("Use FMP calendar for exits", cfg.use_fmp_calendar,
+                           help="Only snapshots fetched before the decision close are used (point-in-time).")
+        mfb = c4.checkbox("FMP market-cap fallback", cfg.mcap_fallback_fmp, help="Approximate universe mode only.")
+        udates = c5.checkbox("FMP dates override EDGAR", cfg.use_fmp_announcement_dates,
+                             help="Opt-in. When the vendor date is earlier, availability = end of that date (20:00 NY).")
+
         st.markdown("**Holding, sizing & costs**")
         c1, c2, c3, c4, c5 = st.columns(5)
         hold = c1.number_input("Holding days", 5, 120, int(cfg.holding_days), 5)
@@ -64,7 +76,9 @@ def strategy_form(cfg: StrategyConfig, key: str = "cfgform") -> StrategyConfig |
                       target_holdings=int(tgt), max_holdings=int(mxh), max_position_weight=mpw,
                       max_adv_participation=advp, max_sector_weight=sec, impact_k=k, default_spread_bps=dsp,
                       cost_multiplier=cm, commission_per_share=comm, exit_before_next_earnings=pre,
-                      enable_risk_overlays=ovl, stop_loss_pct=(slp or None), entry_price_mode=epm)
+                      enable_risk_overlays=ovl, stop_loss_pct=(slp or None), entry_price_mode=epm,
+                      sector_source=secsrc, exclude_fmp_flagged_types=exfmp, use_fmp_calendar=ucal,
+                      mcap_fallback_fmp=mfb, use_fmp_announcement_dates=udates)
     errs = new.validate()
     if errs:
         st.error("; ".join(errs))
