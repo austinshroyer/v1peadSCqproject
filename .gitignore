@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+data/database/*.duckdb
+data/database/*.duckdb.wal
+data/raw/*
+data/processed/*
+!data/raw/.gitkeep
+!data/processed/.gitkeep
+!data/database/.gitkeep
+logs/
+.pytest_cache/
+.DS_Store
+config/app_settings.json

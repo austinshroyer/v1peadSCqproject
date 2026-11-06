@@ -1,0 +1,14 @@
+# CI: runs the deterministic test suite (no network, synthetic data only).
+# The daily data pipeline is intended to run locally (launchd/cron) because the
+# DuckDB database lives on your machine; see scripts/install_schedule.sh.
+name: tests
+on: [push, pull_request]
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.12"}
+      - run: pip install -r requirements.txt
+      - run: python -m pytest -q tests

@@ -1,0 +1,1324 @@
+================================================================================
+ PEAD RESEARCH TERMINAL  -  TECHNICAL README (tchreadme.txt)
+ How the system is built, inside and out
+================================================================================
+
+This document covers:
+  * the architecture
+  * every module and what it owns
+  * the database schema
+  * the data flow from HTTP request to dashboard pixel
+  * the point-in-time rules and where they are enforced
+  * the simulation loop that backtests and paper trading share
+  * the research layer
+  * operational behaviour (idempotency, locking, recovery)
+  * the test strategy
+  * the design decisions behind all of the above, and how to extend the system
+
+README.md is the user guide. This file is for whoever maintains the code.
+
+--------------------------------------------------------------------------------
+CONTENTS
+--------------------------------------------------------------------------------
+  1. Design principles
+  2. Runtime architecture
+  3. Directory map (every file)
+  4. Configuration system
+  5. Database layer and schema
+  6. Data collection (SEC EDGAR, Yahoo)
+  7. Processed layer: price features (DuckDB SQL)
+  8. Earnings events: XBRL quarterisation and event construction
+  9. Trading calendar and announcement timing
+ 10. Signal engine (SUE, EAR, standardisation, composite)
+ 11. Universe and point-in-time market cap
+ 12. The shared simulation core (strategy, execution, accounting)
+ 13. Backtest engine, metrics and validation
+ 14. Paper-trading engine
+ 15. Risk engine
+ 16. AI research layer
+ 17. Pipeline orchestration and scheduling
+ 18. Demo / synthetic data generator
+ 19. Streamlit application
+ 20. Logging and observability
+ 21. Test suite
+ 22. Point-in-time guarantees: an audit map
+ 23. Performance characteristics
+ 24. Extension guide
+ 25. Known technical debt
+
+================================================================================
+1. DESIGN PRINCIPLES
+================================================================================
+
+  P1  ONE implementation of each piece of strategy logic. Signals are built by
+      core/signals.py, trading decisions by core/simulation.PEADStrategy, fills
+      by core/simulation.simulate_fill, and accounting by
+      core/simulation.process_session. The backtester, the paper trader, the UI
+      and the research layer all call these same functions.
+
+  P2  Point-in-time first. Every datum carries the moment it became public.
+      Decisions are made "after the close of session d" and may only use data
+      whose availability is <= that close.
+
+  P3  Raw is immutable; processed is rebuildable.
+        * HTTP payloads are stored gzip-compressed under data/raw/.
+        * Every DuckDB table except the ledgers and account state can be rebuilt
+          from raw data plus code.
+
+  P4  Idempotent everything.
+        * Upserts are keyed on natural keys.
+        * Events are keyed by (cik, fiscal period end).
+        * The paper engine processes each session exactly once.
+        * A lock file prevents overlapping pipeline runs.
+
+  P5  Transparency over false precision.
+        * Assumptions are explicit and flagged per row: assumed spreads,
+          approximate market caps, derived Q4 EPS, EPS taken from the periodic
+          report.
+        * Unavailable data is reported as unavailable, never fabricated.
+
+  P6  Local-first, dependency-light. Python plus DuckDB plus Streamlit. There is
+      no server, no message queue and no cloud. The cost is about $0 per month,
+      plus optional LLM API usage.
+
+================================================================================
+2. RUNTIME ARCHITECTURE
+================================================================================
+
+  +---------------------------+      +-----------------------------------+
+  | run.py (CLI)              |      | Streamlit (app/main.py + pages)   |
+  |  app|demo|collect|daily|  |      |  st.navigation, cached loaders     |
+  |  backtest|paper|check|test|      +-----------------+-----------------+
+  +-------------+-------------+                        |
+                |                                      | calls the same library
+                v                                      v
+  +------------------------------------------------------------------------+
+  | pipeline/          initial_collect, run_daily, ingest (shared)          |
+  | collectors/        SECClient -> SECCollector, PriceCollector            |
+  | core/              database, calendar, earnings, features, signals,     |
+  |                    universe, market, portfolio, risk, simulation        |
+  | backtesting/       engine, metrics, validation, costs                   |
+  | paper_trading/     engine, orders, reconciliation, simulator            |
+  | ai_research/       hypotheses, features, validation, ledger, generator  |
+  +-------------------------------------+----------------------------------+
+                                        |
+                       short-lived DuckDB connections (lock retry)
+                                        v
+        data/database/pead.duckdb   (REAL)     data/database/demo.duckdb (DEMO)
+        data/raw/sec/*.gz, data/raw/prices/*.parquet  (raw layer)
+
+Process model
+  * The UI is one Streamlit process.
+  * The scheduled pipeline (launchd or cron) is a separate process.
+  * DuckDB allows only one writer process at a time. Every DB access therefore
+    goes through core.database.connect(), a context manager that opens a
+    connection, yields it, and closes it immediately. If the file is locked, it
+    retries with exponential back-off for up to about 30 seconds. Long jobs
+    open and close connections per batch, never holding one across network
+    I/O. This is what lets the UI and the cron job coexist.
+
+DEMO vs REAL
+  * Two physical database files. The sidebar toggle chooses which path
+    state.db_path() returns.
+  * db_metadata.data_mode is "DEMO_SYNTHETIC" or "REAL". Backtest caveats read
+    it, so a demo result can never be presented as real.
+
+================================================================================
+3. DIRECTORY MAP
+================================================================================
+
+run.py
+    CLI dispatcher. _ensure_env() re-execs inside .venv when dependencies are
+    missing. The default command builds the demo DB if it is absent and then
+    launches Streamlit.
+
+config/settings.py
+    StrategyConfig (dataclass)
+        All strategy, cost, sizing and risk parameters.
+        to_json(), config_hash(), signal_hash(), replace(), validate().
+    AppSettings (dataclass)
+        Paths, SEC User-Agent, LLM flags, collection settings.
+        PERSISTED_KEYS are saved to config/app_settings.json.
+    load_settings(), default_strategy_config()
+    update_env_file()
+        Writes one KEY=value line into .env (used by the Settings page).
+
+collectors/http.py
+    RateLimiter (minimum interval, thread-safe).
+    SECClient:
+        * requests.Session with the User-Agent
+        * retry/back-off on 403, 429 and 5xx
+        * a 404 raises immediately
+        * save_raw() writes gzip payloads; load_raw_json()
+collectors/sec_collector.py
+    Pure parsers:
+        parse_company_tickers_exchange, parse_submissions, parse_companyfacts,
+        parse_daily_form_index
+    SECCollector (I/O + persistence):
+        refresh_company_list, latest_shares_frame (Frames API),
+        fetch_submissions (including paginated history files),
+        fetch_companyfacts -> store_companyfacts, ciks_with_new_filings
+collectors/price_collector.py
+    normalize_yf_frame (multi-ticker yfinance -> long rows + splits).
+    drop_incomplete_session (no partial intraday bars).
+    PriceCollector.update:
+        * groups tickers by required start date (last stored date − 5 days)
+        * batches of 50
+        * upserts
+    latest_closes (screen only, not stored).
+collectors/benchmark_collector.py
+    update_benchmarks -> benchmark_prices table.
+
+core/logging_utils.py
+    JSON-lines file handler, console handler, DuckDBLogHandler -> system_logs.
+core/database.py
+    MIGRATIONS (versioned DDL), connect(), init_db(), upsert_df() (transactional
+    delete+insert on keys), insert_df(), query_df(), set_meta/get_meta,
+    table_counts().
+core/calendar.py
+    NYSE holiday rules; TradingCalendar (historical sessions + rule-based
+    future sessions); classify_timing; first_tradable_session;
+    announcement_day0; signal_timeline.
+core/earnings.py
+    METRIC_TAGS (XBRL tag priority lists), quarterize_facts, quarter_number,
+    as_of_series, compute_sue (SUEResult), choose_eps_metric, first_reported,
+    build_events_for_company.
+core/features.py
+    FEATURES_SQL (window functions) -> price_features; rebuild_price_features.
+core/universe.py
+    SIC -> sector map, mcap buckets, classify_company (ADR/SPAC/fund flags),
+    pit_shares, attach_pit_market_cap (vectorised, split-adjusted),
+    universe_flags.
+core/signals.py
+    load_calendar, compute_event_base (expensive stage), standardize (cheap
+    stage, rolling window, supports extra signals), build_signals (cached by
+    base hash + data_version), persist_signals.
+core/market.py
+    MarketPanel: wide numpy arrays (dates x tickers) for open/high/low/close/
+    adj_close/adj_factor/volume/raw_close/adv20/vol60/cs_spread20.
+    bar(), get(), last_valid(), last_date(), bench_value().
+core/portfolio.py
+    size_entries (inverse vol plus constraints), sector_exposure.
+core/risk.py
+    evaluate_risk (status machine with hysteresis), rolling_sharpe,
+    portfolio_risk_snapshot, sharpe_floor_from_backtest.
+core/simulation.py
+    Position, Order, Fill, PortfolioState, SessionResult, PEADStrategy (decide,
+    planned_exit), simulate_fill, _close_position, process_session.
+core/data_validation.py
+    CHECKS (SQL integrity and look-ahead checks), run_all_checks ->
+    data_quality_checks.
+
+backtesting/engine.py
+    BacktestEngine.run, BacktestResult, data_caveats, save_result, load_run,
+    list_runs.
+backtesting/costs.py
+    estimate_cost -> CostEstimate.
+backtesting/execution.py
+    Documentation and re-export of the fill model.
+backtesting/metrics.py
+    equity_metrics, annual_returns, trade_metrics, benchmark_relative,
+    exposure_metrics, bucket_performance, yearly_profit_share, full_report.
+backtesting/validation.py
+    PSR, expected_max_sharpe, deflated_sharpe, walk_forward, cost_stress,
+    signal_variants, sensitivity, acceptance_criteria.
+
+paper_trading/engine.py
+    PaperTradingEngine: account lifecycle, load_state, run, _persist_session.
+paper_trading/orders.py
+    order_rows, load_pending_orders.
+paper_trading/reconciliation.py
+    reconcile (ledger re-derivation).
+paper_trading/simulator.py
+    Fill re-export + BrokerAdapter protocol (future).
+
+ai_research/hypotheses.py
+    Hypothesis, SEED (15), registry CRUD, lifecycle (ALLOWED transitions,
+    REQUIRES_APPROVAL), PromotionError.
+ai_research/features.py
+    FeatureContext, FeatureSpec, FEATURES (13 implementable, 2 not),
+    compute_feature.
+ai_research/validation.py
+    forward_labels, build_dataset, validate_hypothesis (stages 1-7),
+    run_holdout (stage 8), signal_correlation_matrix.
+ai_research/experiment_ledger.py
+    record_experiment (append-only, hash chain), load_ledger, trial_count,
+    verify_chain.
+ai_research/generator.py
+    Claude API: generate_hypotheses (structured JSON output), critique.
+ai_research/text_features.py
+    Exhibit 99.1 download, HTML -> text, lexicon tone, uncertainty share,
+    guidance regex.
+
+pipeline/ingest.py
+    rebuild_earnings_events, refresh_processed, bump_data_version (shared by
+    demo and real).
+pipeline/daily.py
+    pipeline_lock, StepRunner, screen_candidates, collect_sec_for,
+    initial_collect, snapshot_universe, run_daily.
+
+demo/synthetic.py
+    DemoSpec, generate (synthetic market + SEC-shaped payloads),
+    build_demo_database.
+
+app/main.py
+    Page config, sidebar (data-mode toggle, paper status), st.navigation.
+app/components/state.py
+    Settings, data mode, db_path, cached queries keyed by data_version, cached
+    signals.
+app/components/ui.py
+    CSS, banners, status badges, formatters.
+app/components/charts.py
+    Plotly builders using the validated palette (dark and light steps).
+app/components/config_form.py
+    Full StrategyConfig form.
+app/pages/*.py
+    overview, market_earnings, portfolio, paper_trading_page, risk_management,
+    strategy_research, ai_research_page, settings.
+    (Two page files carry a _page suffix so they cannot shadow the
+    paper_trading and ai_research packages when Streamlit executes them as
+    scripts.)
+
+tests/
+    conftest.py (session fixture: 70-company synthetic DB),
+    test_signals_unit.py, test_timing_costs_sizing_risk.py,
+    test_integration.py, test_ui_pages.py.
+scripts/
+    run_daily.sh (cron/launchd wrapper), install_schedule.sh (launchd plist or
+    cron line).
+.github/workflows/tests.yml
+    CI test run.
+.streamlit/config.toml
+    Dark theme, headless server, telemetry off.
+
+================================================================================
+4. CONFIGURATION SYSTEM
+================================================================================
+
+Precedence
+  * Environment variables (from .env via python-dotenv, never overriding the
+    real environment) hold secrets and paths.
+  * config/app_settings.json holds the non-secret settings the UI can write.
+  * StrategyConfig defaults are filled from AppSettings (initial capital, cost
+    defaults, benchmark) by default_strategy_config().
+
+StrategyConfig is the unit of reproducibility
+  * config_hash() = sha256 of the sorted JSON of all fields (first 16 hex
+    characters). It is stored with every backtest run and ledger entry.
+  * signal_hash() covers only the fields that change signal values. It keys
+    calculated_signals.
+  * core.signals.base_hash() covers only the fields that change the expensive
+    event-base stage: signal_mode (it alters the timeline), EPS-history
+    settings, sigma floor, benchmark, universe mode and BMO entry. Weights,
+    percentiles and the window do NOT invalidate the base, which is why
+    walk-forward grids are cheap.
+
+================================================================================
+5. DATABASE LAYER AND SCHEMA
+================================================================================
+
+Engine: DuckDB, a single file per mode.
+Migrations: core/database.MIGRATIONS is an ordered list of (version, desc, sql).
+  * init_db() applies the missing versions inside a transaction and records
+    them in schema_version.
+  * Rule: never edit an applied migration; append version N+1.
+Timestamps: naive UTC TIMESTAMPs everywhere. The original local announcement
+  time is kept as text (earnings_events.announcement_local,
+  announcement_tz = America/New_York).
+
+Raw layer
+  raw_downloads(source, resource_key, path, fetched_at, sha256, bytes, status)
+    Registry of payloads on disk: data/raw/sec/<key>.gz and
+    data/raw/prices/batch_*.parquet.
+
+Reference / ingest tables
+  companies
+    One row per CIK: ticker, exchange, SIC, sector, entity type, filer
+    category, FYE, flags (is_adr, is_spac, is_fund, files_10q),
+    exclusion_reason, is_candidate, screen_market_cap, fetch timestamps.
+  sec_filings(cik, accession, form, filing_date, acceptance_utc, report_date,
+              items, primary_document, is_xbrl)
+    acceptance_utc comes from the Submissions acceptanceDateTime, which is true
+    UTC (verified: Apple's 16:30 ET releases show 20:30Z in summer and 21:30Z
+    in winter).
+  daily_prices(ticker, date, open, high, low, close, adj_close, volume, source)
+    OHLC are split-adjusted as delivered by Yahoo; adj_close is also
+    dividend-adjusted.
+  corporate_actions(ticker, date, action='split', value=ratio)
+  benchmark_prices(ticker, date, ...)   same shape as daily_prices
+  shares_outstanding(cik, as_of_date, shares, accession, form, filed_date,
+                     source_tag)
+    dei cover-page counts, summed across share classes per filing.
+  quarterly_financials(cik, metric, period_start, period_end, value, unit, tag,
+                       accession, form, fiscal_year, fiscal_period, filed_date,
+                       available_time, derived, derivation)
+    EVERY reported version of every quarterly value; key (cik, metric,
+    period_end, accession).
+
+Processed tables
+  price_features
+    Features of section 7.
+  earnings_events
+    Section 8. Key: event_id = "<cik>-<YYYYMMDD period end>".
+  calculated_signals(signal_hash, event_id, ...)
+    Snapshot of build_signals output (persisted by the pipeline and the paper
+    engine).
+  universe_snapshots(snapshot_date, ticker, ...)
+    Daily forward-looking survivorship record.
+
+Research / simulation tables
+  backtest_runs
+    Run metadata, config JSON and hash, metrics JSON, data_mode, caveats,
+    kind (backtest | walk_forward_test | hypothesis_dev | hypothesis_holdout),
+    experiment link.
+  backtest_equity(run_id, date, equity, gross_equity, cash, positions_value,
+                  n_positions, benchmark, drawdown, risk_status)
+  backtest_trades(run_id, trade_id, ...)
+    Full round trips with costs, exit reason, mcap bucket and signal values.
+  signal_registry, signal_status_history
+    Hypotheses and their lifecycle.
+  experiment_ledger
+    Append-only, hash-chained (row_sha).
+
+Paper trading tables
+  paper_accounts
+    Cash, status (RUNNING / PAUSED / HALTED), last_processed_date, start_date,
+    config_json, reference_run_id, peak_equity, cum_costs, realized_pnl,
+    risk_status, halt_reason.
+  portfolio_positions
+    Current positions snapshot: units, shares, entry data, planned exit,
+    signal_json.
+  paper_trading_orders
+    All orders with status: PENDING, FILLED, EXPIRED, UNFILLED, CANCELLED or
+    REJECTED. simulated = TRUE.
+  paper_trading_fills
+    Immutable fill ledger. simulated = TRUE.
+  paper_equity
+    Daily equity series.
+  paper_closed_trades
+
+Risk and operations tables
+  risk_metrics(scope, as_of, ...)
+    scope = "paper:<account>".
+  risk_events
+    Every status transition with an explanation.
+  system_logs
+  pipeline_runs(run_id, step, started_at, finished_at, status, rows_affected,
+                detail)
+  data_quality_checks
+  press_release_text
+  db_metadata(key, value)
+    data_mode, data_version (a random token bumped on every data rebuild; it
+    invalidates UI and signal caches), last_* timestamps.
+
+upsert_df
+  1. Drop duplicate keys within the frame (last wins).
+  2. BEGIN.
+  3. DELETE matching keys.
+  4. INSERT.
+  5. COMMIT, or ROLLBACK on error.
+This makes every collector re-runnable without duplicates (tested).
+
+================================================================================
+6. DATA COLLECTION
+================================================================================
+
+SEC EDGAR (collectors/http.py + sec_collector.py)
+  * The User-Agent is mandatory (SEC policy). The client refuses to start
+    without one containing "@".
+  * Rate limiting: a minimum interval of 1/8 s between requests (the SEC limit
+    is 10/s).
+  * Retry: up to 5 attempts with exponential back-off (1 s doubling to 30 s) on
+    403, 429 and 5xx; immediate failure on 404.
+
+  Endpoints used:
+    company_tickers_exchange.json    universe of current filers
+    /submissions/CIK##########.json  plus filings.files[] history pages
+    /api/xbrl/companyfacts/CIK##########.json
+    /api/xbrl/frames/dei/EntityCommonStockSharesOutstanding/shares/CY{y}Q{q}I.json
+                                     cheap market-cap screen
+    /Archives/edgar/daily-index/{y}/QTR{q}/form.YYYYMMDD.idx
+                                     incremental detection
+    /Archives/edgar/data/{cik}/{acc}/index.json + exhibit
+                                     optional press-release text
+
+  parse_companyfacts
+    For each metric in METRIC_TAGS it walks the tags in priority order (for
+    example Revenues, then RevenueFromContractWithCustomer..., then
+    SalesRevenueNet). It keeps periodic forms only and quarterises each tag
+    separately (section 8). It then keeps one value per (period_end,
+    accession), choosing the best tag and preferring direct over derived
+    values. This handles ASC 606 tag switches.
+  store_companyfacts
+    Maps each accession to its acceptance_utc via sec_filings. Without one, it
+    uses the filed date + 29 h (the end of the filing day in New York,
+    expressed in UTC) as the conservative available_time.
+
+Yahoo (collectors/price_collector.py)
+  * yf.download with auto_adjust=False and actions=True, so we get both Close
+    (split-adjusted) and Adj Close (split- and dividend-adjusted) plus split
+    events.
+  * Incremental: re-fetch from last_date − 5 days to pick up vendor
+    corrections. Upserts make the overlap harmless.
+  * Partial bars: drop_incomplete_session removes today's bar before 16:30 New
+    York time.
+  * Raw batches are written to data/raw/prices/*.parquet (best effort).
+  * Failures are counted per ticker. yfinance's own logger is silenced to
+    CRITICAL.
+
+Candidate screen (pipeline/daily.screen_candidates)
+  1. Listed filers (Nasdaq / NYSE / NYSE American / CBOE), excluding tickers
+     with "-" or "^" (preferreds, warrants, units).
+  2. Join cover-page shares from the last three instant frames.
+  3. Multiply by the last Yahoo close to get the market cap.
+  4. Keep [min × (1 − buffer), max × (1 + buffer)] with price ≥ ½ the minimum
+     and dollar volume ≥ ½ the minimum.
+  5. Evenly spaced sample by market cap up to max_companies, plus
+     seed_tickers.
+  6. Mark companies.is_candidate.
+
+  Note: the screen uses *current* market cap, which is a survivorship-type
+  selection for history. The buffer softens it; this is documented.
+
+================================================================================
+7. PROCESSED LAYER: PRICE FEATURES (core/features.py)
+================================================================================
+
+price_features is built with one CREATE OR REPLACE TABLE ... AS statement of
+DuckDB window functions over daily_prices joined to split events. Every window
+is trailing (ROWS ... PRECEDING AND CURRENT ROW); the one exception is the
+split factor, which looks forward by construction because it describes how the
+vendor adjusted history.
+
+  split_cum_log(t) = Σ ln(ratio) over splits with ex-date > t
+                     (ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING)
+  raw_close        = close × exp(split_cum_log)
+                     Split-UNadjusted, i.e. the price actually seen that day.
+                     Needed for the $3 filter and for market cap.
+  adj_factor       = adj_close / close
+                     Converts execution prices (open, close) into total-return
+                     units.
+  ret              = adj_close_t / adj_close_{t−1} − 1
+  dollar_volume    = close × volume
+                     Split-invariant, because both are split-adjusted.
+  adv20            = AVG(dollar_volume) over 20 rows
+  vol60            = STDDEV_SAMP(ret) over 60 rows, requiring ≥ 20 obs
+  cs_spread        = Corwin–Schultz (2012) two-day estimator:
+                       β = ln(H_{t−1}/L_{t−1})² + ln(H_t/L_t)²
+                       γ = ln(max(H)/min(L))² over the two days
+                       α = (√(2β) − √β)/(3 − 2√2) − √(γ/(3 − 2√2))
+                       S = 2(e^α − 1)/(1 + e^α), floored at 0
+                     With the overnight adjustment (shift the day-t range when
+                     its low > the previous close, or its high < the previous
+                     close).
+  cs_spread20      = AVG(cs_spread) over 20 rows, requiring ≥ 5 obs
+
+Why the split factor looking forward is not look-ahead
+  Yahoo's history is already split-adjusted with the vendor's knowledge of
+  future splits. raw_close undoes that adjustment to recover the price that
+  actually printed on day t, which was known on day t. Market cap then combines
+  raw_close with the share count as reported, so both sides are as-of t.
+
+================================================================================
+8. EARNINGS EVENTS (core/earnings.py, pipeline/ingest.py)
+================================================================================
+
+8.1 quarterize_facts(df, instant=False)
+  Input: one tag's companyfacts rows (start, end, val, accn, form, filed, fy, fp).
+  * Direct quarters: duration 70–110 days -> a quarterly value
+    (derived = False).
+  * YTD rows (110–380 days) are matched against the prior cumulative value
+    with the same start date (from the pool of 70–380 day rows) where:
+      - prior.end < row.end
+      - prior.filed <= row.filed         <- point-in-time: the prior must
+                                            already be public
+      - row.end − prior.end is 70–110 days
+    Take the most recent prior end, then its most recently filed version.
+    Q = YTD(end) − YTD(prior end), derived = True, with a human-readable
+    derivation string.
+  * This handles Q4 = FY − 9M, quarterly OCF from YTD cash flows, and so on.
+  * Within a filing, a direct value beats a derived one.
+  * Instant concepts (Assets) pass through with period_start = NULL.
+
+8.2 Versions and point-in-time history
+  Every (period_end, accession) is a version with an available_time. Two ways
+  to read them:
+  * as_of_series(versions, t): latest version per period with
+    available_time < t, indexed by quarter_number.
+  * The signal engine uses the equivalent O(n) sweep-line instead (section 10).
+
+  quarter_number(p) = round(days since 2000-01-01 / 91.3125)
+    A calendar-quarter index that maps 52/53-week fiscal period ends (for
+    example Dec 30 vs Dec 31) to the same quarter. YoY comparisons use qn − 4.
+
+8.3 build_events_for_company
+  1. choose_eps_metric: diluted EPS unless its period coverage is < 70% of
+     basic EPS.
+  2. first_reported(versions): the earliest non-amendment version per period.
+     This is the value "as announced".
+  3. Candidate 8-Ks: form 8-K with item 2.02, sorted by acceptance time.
+  4. Walk the periods chronologically. For period p (with report acceptance
+     R_p), pick the earliest unused 8-K with acceptance in
+     (period_end + 1 day, R_p + 1 hour].
+       * Processing chronologically and marking 8-Ks as used means a late
+         prior-quarter 8-K is consumed by the prior quarter (tested).
+       * If the 8-K precedes the report: announcement = the 8-K,
+         classification "8K_ITEM_2.02", flag "eps_from_periodic_report".
+       * Otherwise: announcement = the report, classification
+         "PERIODIC_REPORT".
+       * Periods with report lag > 200 days are skipped as anomalous.
+  5. Output, one row per period:
+       * eps, revenue and net income (first reported)
+       * eps_source_lag_days
+       * event_time_utc = available_time_utc = the announcement acceptance
+       * report accession, form and time
+       * SEC source URL
+       * data_flags
+  6. rebuild_earnings_events adds is_demo and the local timestamp, upserts on
+     event_id, and bumps data_version.
+
+================================================================================
+9. TRADING CALENDAR AND TIMING (core/calendar.py)
+================================================================================
+
+TradingCalendar(sessions, extend_to)
+  * sessions = the distinct benchmark (IWM) dates: ground truth for which days
+    traded.
+  * extend_to adds rule-based future sessions (an NYSE holiday generator:
+    New Year (observed, except a Friday Dec 31), MLK, Presidents, Good Friday
+    via the Easter algorithm, Memorial, Juneteenth (≥ 2022), July 4, Labor,
+    Thanksgiving, Christmas).
+  * n_historical = the number of real sessions. Simulations only run over
+    sessions[:n_historical]; future sessions exist only to schedule planned
+    exits and projected dates.
+  * Navigation is np.searchsorted over datetime64[D]: index_on_or_after,
+    index_on_or_before, next_session, prev_session, offset(d, n),
+    sessions_between(a, b) (counts the half-open interval (a, b]).
+
+classify_timing(available_utc)
+  Converts to America/New_York (DST-aware via zoneinfo):
+    non-session day            -> NON_SESSION
+    before 09:30               -> BMO
+    09:30 to before 16:00      -> DURING
+    16:00 or later             -> AMC
+
+signal_timeline(available_utc, cal, mode, bmo_same_day_entry)
+  day0
+    The first session on or after the local announcement date.
+  ear_end
+    day0 + 1 session.
+  composite / ear_only
+    observable_date = ear_end, entry_date = day0 + 2.
+  sue_only
+    decision = the first session whose close >= available; entry = the next
+    session; observable = the session before entry.
+    With bmo_same_day_entry and BMO timing: entry = the same morning's open.
+  first_tradable
+    The first session whose open > available (diagnostic).
+  Every session_open_utc / session_close_utc conversion is DST-correct.
+
+================================================================================
+10. SIGNAL ENGINE (core/signals.py)
+================================================================================
+
+Two stages, so parameter sweeps stay cheap.
+
+Stage 1: compute_event_base(db, cfg)   [cached by (db, base_hash, data_version)]
+  a. Load events joined to company flags, all EPS versions, benchmark returns
+     and share counts.
+  b. SUE sweep line. For each (cik, eps_tag), sort versions by available_time
+     and events by available_time_utc. Advance a pointer adding versions with
+     available_time < event time into a dict qn -> value (later versions
+     overwrite earlier ones), then call compute_sue(dict, qn, eps). This is
+     O(versions + events) per company and exactly point-in-time.
+  c. Timeline via signal_timeline per event, plus day−1 and day+1 sessions.
+  d. EAR. Three LEFT JOINs from a registered DataFrame to price_features (the
+     stock ret on d−1, d0, d+1). The benchmark comes from a dict:
+       EAR = Σ (r − r_b)
+     EAR is set to NaN if day0+1 is beyond the last real session (not yet
+     observable).
+  e. Decision features. ASOF LEFT JOIN of price_features (raw_close, adv20,
+     vol60, cs_spread20) at the observable date. Features more than 7 days
+     stale are nulled.
+  f. Point-in-time market cap via attach_pit_market_cap (section 11).
+  g. Projected next announcement: the company's announcement for quarter
+     q − 3 (the same fiscal quarter one year before the NEXT quarter) + 364
+     days, if that announcement is before the current one; otherwise day0 +
+     91 days.
+
+Stage 2: standardize(base, cfg, extra={})
+  a. universe_flags: passes_mcap / price / adv / type -> in_universe, plus a
+     readable exclusion reason.
+  b. qualifies = in_universe ∧ observable ∧ the signals the mode needs are
+     present.
+  c. Sort the qualifying rows by observable_date. For each unique date D:
+       * window = rows with observable_date in (D − W days, D], found with two
+         searchsorted calls
+       * n = window size; ref_vol = the median vol60 in the window (for sizing)
+       * SUE: winsorise bounds = the window's 1st/99th percentiles; the clipped
+         value is reported even when n < min_window_obs
+       * if n >= min_window_obs:
+           - z = (clip(x) − mean(clip(window))) / sd(clip(window)) for SUE,
+             EAR and each extra column
+           - composite = w_s·z_sue + w_e·z_ear + Σ w_x·nan_to_num(z_x)
+             (mode-specific)
+           - rank_pct = the share of the window's composites <= this one
+             (composites stored at their own time)
+  d. selected = qualifies ∧ rank_pct >= entry_percentile ∧ entry_date known.
+
+  Leakage argument
+    Every statistic for date D uses only rows with observable_date <= D.
+    test_standardisation_has_no_future_leakage removes all later rows and
+    asserts identical outputs.
+
+build_signals = stage 1 (cached) + stage 2. persist=True writes
+calculated_signals keyed by signal_hash.
+
+================================================================================
+11. UNIVERSE AND POINT-IN-TIME MARKET CAP (core/universe.py)
+================================================================================
+
+classify_company (current SEC metadata, NOT point-in-time)
+  files_10q
+    The company has 10-Q or 10-K filings.
+  is_adr
+    20-F, 40-F or 6-K filer without 10-Qs.
+  is_spac
+    SIC 6770, or "ACQUISITION CORP" in the name with SIC in
+    {None, 6770, 6799}.
+  is_fund
+    SIC 6221/6722/6726, fund-like name tokens, or entityType "investment".
+  exchange
+    Must be a US national exchange.
+
+sic_to_sector
+  The narrowest matching SIC range wins. The mapping is approximate, not GICS.
+
+attach_pit_market_cap(events, shares, feats_at, splits, mode)
+  1. merge_asof by cik: the latest share count with
+     filed_date + 1 day <= decision date.
+  2. In approximate mode, a missing count falls back to the cik's earliest
+     count (flagged approx_future_shares). In strict mode it stays missing,
+     which fails the market-cap filter.
+  3. Split adjustment: multiply shares by Π(ratio) over splits with ex-date in
+     (share_count_date, decision_date]. A count reported before a 2:1 split is
+     doubled.
+  4. market_cap = raw_close × adjusted shares.
+
+================================================================================
+12. THE SHARED SIMULATION CORE (core/simulation.py)
+================================================================================
+
+This module guarantees that backtest and paper performance are comparable.
+
+State
+  PortfolioState(cash, initial_capital, positions{ticker: Position},
+                 pending[Order], peak_equity, equity_history, equity_dates,
+                 traded_events, cum_costs, realized_pnl, risk: RiskState)
+  Position
+    units (total-return units), shares (indicative), entry date / price /
+    adj price / notional / cost, planned_exit_date, sector, market cap, target
+    weight, signal snapshot, last prices, bench_at_entry.
+  Valuation
+    value = units × last adj_close. Dividends therefore accrue through the
+    adjusted series.
+
+process_session(state, d, market, strategy, cfg, cal, sharpe_floor,
+                reconciliation_ok, decide)
+  1. Execute due orders (execution_date <= d) in stage order:
+       MOO SELL -> MOO BUY -> MOC SELL.
+     * A BUY whose execution session has passed -> EXPIRED.
+     * A SELL with no bar -> UNFILLED; it is re-decided the next day because
+       its exit condition still holds.
+     * A BUY with no bar -> EXPIRED.
+     * A BUY larger than cash is scaled down, or REJECTED if below the minimum
+       position size.
+     * Fills debit or credit cash including costs. Sells produce a closed-trade
+       record: gross/net P&L, benchmark return over the hold, holding sessions.
+  2. Data-ended check: a position whose last available bar is >= 5 sessions
+     old is closed at that last close (reason data_ended). This covers
+     delistings within the data we do have.
+  3. Mark to market at the close.
+  4. Equity, peak, risk evaluation (section 15).
+  5. If decide: strategy.decide(...) for the next session. New orders are
+     appended only if no pending order exists for the same (ticker, side),
+     which prevents duplicate orders.
+
+PEADStrategy.decide(state, d, market, risk)
+  Exits (held positions), in this order:
+    * planned_exit_date <= the next session -> MOC sell
+      (reason holding_period or pre_earnings)
+    * a newer announcement for the ticker became available after entry and at
+      or before this close -> MOO sell (new_earnings_observed)
+    * optional stop-loss variant -> MOO sell
+  Entries (only if risk.allow_entries):
+    1. Candidates = selected signals with entry_date in
+       [next − max_entry_delay_days sessions, next].
+    2. Remove events already traded and tickers already held or being traded.
+    3. GUARD: keep only observable_date <= d; raise if any entry_date > next.
+    4. Attach vol60 and adv20 as of d (MarketPanel.last_valid).
+    5. Compute sector weights after the pending exits.
+    6. size_entries (section 13).
+    7. planned_exit = min(entry + holding_days sessions, the session before the
+       projected next announcement − buffer). Skip the trade if that is not
+       after entry.
+    8. Snapshot the signal into the order (exposed later in the Portfolio
+       inspector).
+
+simulate_fill(order, bar, market, cfg, position)
+  * Price: open for MOO; close for MOC; (O+H+L+C)/4 for the vwap_proxy entry
+    mode.
+  * adj_price = price × adj_factor.
+  * BUY: units = notional / adj_price.
+  * SELL: notional = units × adj_price.
+  * Cost: estimate_cost(notional, price, cs_spread20, vol60, adv20, ...) using
+    the last valid values within 5 sessions.
+
+Order IDs are uuid4-based ("O" or "F" + 14 hex characters), so they are unique
+across processes and runs.
+
+================================================================================
+13. BACKTEST ENGINE, METRICS, VALIDATION
+================================================================================
+
+BacktestEngine(db, cfg, signals=None, cal=None).run(start, end, ...)
+  * Builds signals once (or accepts precomputed ones).
+  * Loads a MarketPanel for the tickers that are ever selected inside the
+    window, plus the benchmark.
+  * Starts flat with initial capital and calls process_session for each
+    historical session. On the last session, decide=False.
+  * Then liquidates remaining positions at the final close
+    (reason end_of_backtest) so every P&L is realised.
+  * Computes metrics, annual returns and buckets; attaches caveats
+    (data_caveats); persists the run, equity and trades unless persist=False.
+
+  Gross equity = net equity + cumulative costs. This is a first-order
+  approximation that ignores the compounding effect of costs on later sizes.
+
+metrics.full_report
+  equity_metrics
+    total return, CAGR, annualised volatility, Sharpe (rf configurable, √252),
+    Sortino, max drawdown, Calmar, skew, raw kurtosis, best/worst day
+  gross_* variants
+  trade_metrics
+    hit rate, average/median trade return, average excess, holding period,
+    total costs, average round-trip bps, profit factor, share of trades with
+    an assumed spread
+  benchmark_relative
+    beta, annualised alpha, tracking error, information ratio, correlation,
+    benchmark CAGR, excess CAGR
+  exposure_metrics
+    average exposure, average/max positions, % of days invested, annual
+    turnover
+  max_year_profit_share
+
+validation.py
+  probabilistic_sharpe(sr, sr*, n, skew, kurt)
+      = Φ((sr − sr*)·√(n − 1) / √(1 − γ3·sr + (γ4 − 1)/4·sr²))
+  expected_max_sharpe(N, Var[SR])
+      = √Var·((1 − γ)·Φ⁻¹(1 − 1/N) + γ·Φ⁻¹(1 − 1/(N·e))),
+    where γ is the Euler–Mascheroni constant.
+  deflated_sharpe
+    PSR against that expected maximum. The cross-trial variance comes from
+    the recorded trial Sharpes, or falls back to the estimator variance
+    (flagged).
+  walk_forward
+    Yearly folds, train_years history, embargo = holding_days + 5 sessions,
+    grid search on train Sharpe, one test run per year, chained
+    out-of-sample returns, DSR with the trial count. Signals are cached per
+    (signal_hash, percentile).
+  cost_stress / signal_variants / sensitivity
+    Loops of BacktestEngine runs.
+  acceptance_criteria
+    The four research thresholds.
+
+================================================================================
+14. PAPER-TRADING ENGINE (paper_trading/)
+================================================================================
+
+create_account(cfg, start_date, reference_run_id)
+  Snaps start_date to a session; last_processed_date = start; inserts an
+  initial equity row.
+
+run(until=None)
+  1. Read the account. If PAUSED -> return.
+  2. reconcile(). On mismatch -> set HALTED (with a reason and a risk_events
+     row) and return.
+  3. If HALTED -> return.
+  4. todo = historical sessions after last_processed_date, up to until.
+  5. signals = build_signals(persist=True); state = load_state().
+     Pending orders are rebuilt from paper_trading_orders WHERE
+     status = 'PENDING'.
+  6. MarketPanel covering the held tickers, pending orders and recent
+     selections, from (the earliest entry − 120 days).
+  7. sharpe_floor = the 5th percentile of the reference backtest's rolling
+     126-day Sharpe (if one is set).
+  8. For each session: process_session(...), then _persist_session(...) in
+     ONE transaction:
+       * order upserts and status updates
+       * fill inserts
+       * closed trades
+       * positions snapshot (delete + insert)
+       * equity row
+       * risk metrics
+       * risk events
+       * account update (cash, last_processed_date, peak, costs, realised,
+         risk status)
+     A failure rolls back that session only. The next run resumes there.
+
+reconcile(db, account)
+  cash_ledger  = initial − Σ(buy notional + cost) + Σ(sell notional − cost)
+  units_ledger = Σ(±units) per ticker
+  Compared with paper_accounts.cash and portfolio_positions.units.
+  Tolerances: $0.01 and 1e−6 units.
+
+Replay vs forward
+  If start_date < created_at − 3 days, the UI labels the sessions before
+  created_at as a historical replay.
+
+Consistency test
+  test_paper_matches_backtest
+    Paper created at (start − 1) versus a backtest starting at start, both up
+    to the same end, gives identical trade_ids and net P&L to 1e−9 relative
+    tolerance.
+
+================================================================================
+15. RISK ENGINE (core/risk.py)
+================================================================================
+
+evaluate_risk(equity_history, peak, cfg, date, prev_status, sharpe_floor,
+              reconciliation_ok) -> (RiskState, [RiskEvent])
+
+  dd = 1 − equity / peak
+
+  Hysteresis
+    The thresholds drop by dd_recovery_buffer (2%) when the previous status
+    was already at or above that level, so a trigger clears only at
+    threshold − 2%.
+
+  Triggers
+    dd > 20%                                     -> NO_NEW_ENTRIES
+    dd > 12%                                     -> REDUCED (size_mult = 0.5)
+    rolling 126-day Sharpe < floor (if a floor exists and enough history)
+                                                 -> PAUSED
+    reconciliation_ok = False                    -> HALTED
+
+  Severity order: NORMAL < REDUCED < PAUSED < NO_NEW_ENTRIES < HALTED. The
+  most severe trigger wins. allow_entries is true for NORMAL and REDUCED only.
+
+  A RiskEvent is emitted only on a status change, carrying the trigger, value,
+  threshold and a plain-English explanation; a "recovered" event is emitted
+  when status returns to NORMAL.
+
+portfolio_risk_snapshot
+  20/60-day volatility, 6-month Sharpe, gross exposure, cash weight, maximum
+  position and sector weight, sector map. Persisted daily to risk_metrics for
+  paper trading.
+
+================================================================================
+16. AI RESEARCH LAYER (ai_research/)
+================================================================================
+
+16.1 Registry and lifecycle (hypotheses.py)
+  STATUSES: proposed, in_development, testing, failed, passed_validation,
+            paper_trading, approved_for_live, retired
+
+  ALLOWED transitions (explicit graph):
+    proposed           -> in_development, testing, retired
+    in_development     -> testing, proposed, retired
+    testing            -> failed, passed_validation, in_development, retired
+    failed             -> in_development, testing, retired
+    passed_validation  -> paper_trading, retired, in_development
+    paper_trading      -> approved_for_live, retired, passed_validation
+    approved_for_live  -> retired, paper_trading
+    retired            -> proposed
+
+  REQUIRES_APPROVAL = {paper_trading, approved_for_live}
+    * The approver must be a non-empty human name; "llm", "ai", "system" and
+      "auto" are rejected.
+    * Entering paper_trading additionally requires coming from
+      passed_validation.
+
+  Every transition is written to signal_status_history. add_hypothesis sets
+  implementable and implementation_note from FEATURES[feature_key].
+
+16.2 Feature library (features.py)
+  Each feature is fn(FeatureContext) -> Series indexed by event_id.
+  FeatureContext.financial_versions(metric) loads and caches all versions with
+  their quarter numbers.
+
+  _pit_values(metric)
+    The current quarter's first-reported value, plus the q−4 value as known
+    strictly before the announcement.
+  _seasonal_surprise(metric)
+    The same sweep line + compute_sue as SUE (used for revenue).
+
+  Price-based features come from one DuckDB join at day0, day+1 and day−1.
+  They are PIT-safe for composite entries because the signal is observable at
+  the close of day+1.
+
+  Text features read press_release_text.
+  Not implementable: sue_x_institutional, short_interest_change (no free PIT
+  data). compute_feature raises for them.
+
+16.3 Validation (validation.py)
+  forward_labels
+    Benchmark-excess total return from the entry open (open × adj_factor) to
+    the close 60 sessions later. The label end date is kept for purging.
+
+  build_dataset
+    Qualifying events + labels + the candidate feature.
+
+  Holdout
+    Rows with observable_date >= max − 2 years are held out. Development rows
+    must have label_end < holdout_start.
+
+  Stage 1: purged walk-forward CV
+    * The development set is split into 5 chronological folds.
+    * For k = 1..4: train = folds < k with label_end < test_start − 5 sessions.
+    * IC = Spearman(sign × feature, label).
+    * Incremental IC = Spearman(sign × feature, label residual after a linear
+      fit on the composite estimated on train).
+    * Pass: mean incremental IC > 0 and >= 3 positive folds.
+  Stage 3
+    Trial count from the ledger (+1).
+  Stage 6
+    Fama–MacBeth by month: regress the label on [1, z(composite), z(feature)].
+    t = mean/SE; t_adj = t/√3 for ~3 overlapping monthly cohorts per 60-day
+    label. Pass: t_adj >= 2.
+  Stage 7
+    |Spearman| with SUE, EAR and composite < 0.7.
+  Stages 4/5
+    Base vs augmented backtests on the development period (augmented =
+    standardize(extra={cand_feature: w})). The augmented run is persisted
+    (kind hypothesis_dev).
+    * DSR >= 0.95, using prior trial Sharpes from the ledger.
+    * The 2× cost augmented run must have a positive total return.
+  Result
+    Recorded in the ledger (status passed_pre_holdout or failed); the registry
+    moves to failed on any failure.
+  run_holdout
+    * Refuses unless a passed_pre_holdout row exists AND no holdout row exists.
+    * Runs base vs augmented over the last 2 years.
+    * Records the result; moves the hypothesis to passed_validation or failed.
+
+16.4 Ledger (experiment_ledger.py)
+  * Insert-only.
+  * row_sha = sha256(previous row_sha + JSON of this row without created_at).
+  * trial_number = count of non-"note" rows + 1.
+  * verify_chain recomputes the chain; test_ledger_append_only_and_tamper_evident
+    edits a row and expects detection at that index.
+  * Notes (edits, LLM critiques) and retirements are new rows, never updates.
+
+16.5 LLM (generator.py)
+  * Anthropic Python SDK, model from PEAD_LLM_MODEL (default
+    claude-opus-5-5), output_config effort "medium".
+  * Hypothesis generation uses output_config.format json_schema, so responses
+    are schema-valid JSON.
+  * Calls go through client.beta.messages.create with the server-side refusal
+    fallback (betas ["server-side-fallback-2026-07-01"], fallbacks "default").
+    If the installed SDK or the model rejects that, it falls back to
+    messages.create.
+  * Handles stop_reason "refusal" and "max_tokens", plus typed SDK errors
+    (authentication, rate limit, connection).
+  * The system prompt lists exactly which data exist and which feature keys
+    are implemented. Unknown feature keys are nulled.
+  * Proposals are stored as proposed / created_by = llm.
+  * critique() asks for a skeptical review and is stored as a ledger note.
+  * Nothing the LLM returns can change a status beyond "proposed".
+
+================================================================================
+17. PIPELINE ORCHESTRATION (pipeline/)
+================================================================================
+
+pipeline_lock(settings)
+  * data/pipeline.lock holds the PID. An existing lock whose PID is alive
+    raises PipelineLocked.
+  * A dead PID's lock is treated as stale and removed (crash recovery).
+
+StepRunner.run(name, fn)
+  Executes the step, catches exceptions, and writes pipeline_runs(run_id, step,
+  started, finished, status, rows, detail with a traceback tail). Independent
+  steps keep running after a failure.
+
+initial_collect
+  screen -> sec -> benchmarks -> prices -> features -> events -> validate ->
+  signals -> universe; sets the last_* metadata.
+
+run_daily(steps=None, demo=False)
+  sec
+    * Daily form indexes from (last_sec_update − 2 days) to today, intersected
+      with the candidates.
+    * Plus up to 200 candidates never fetched (recovery from interrupted
+      initial runs).
+    * Re-fetch submissions and company facts for them.
+  prices
+    Benchmarks + candidates, incremental.
+  features
+    Full SQL rebuild (seconds).
+  events
+    Rebuild for the touched CIKs.
+  validate, signals (persist), universe (snapshot), paper (engine.run if an
+  account exists).
+
+  Demo mode skips the network steps.
+
+snapshot_universe
+  The latest raw price and ADV per candidate as of the last feature date, the
+  latest share count filed before that date, type flags -> universe_flags ->
+  upsert into universe_snapshots.
+
+Scheduling
+  scripts/install_schedule.sh writes ~/Library/LaunchAgents/com.pead.daily.plist
+  (Mon–Fri at HH:MM, default 18:30 local). launchd runs a missed job when the
+  Mac wakes. Use --cron for a crontab line, or --uninstall.
+  scripts/run_daily.sh cds to the project and appends to
+  logs/daily_pipeline.log.
+
+================================================================================
+18. DEMO / SYNTHETIC DATA (demo/synthetic.py)
+================================================================================
+
+Deterministic (numpy default_rng(seed)). generate(spec) produces:
+
+  * A rule calendar from start to end (default: yesterday).
+  * A market factor (with two stress episodes) plus 10 sector factors. IWM is
+    the compounded market factor with synthetic OHLC.
+
+  * Per company:
+      - beta, idiosyncratic vol, log-uniform market cap ($40M–$2.6B), price
+        ($4–$60)
+      - Quarterly EPS: seasonal random walk with drift plus shocks. The
+        standardised shock is the "true surprise".
+      - Announcement times with a timing mix: ~45% AMC, ~40% BMO, ~10%
+        intraday, ~5% Saturday.
+      - Returns = beta·market + sector + idiosyncratic + σ²/2 drag
+        compensation
+          + an announcement jump (0.025 × surprise + noise) on the reaction
+            day
+          + a drift of pead_strength × 0.00045 × surprise per day for 60
+            sessions   <- the injected PEAD
+      - OHLC, volume (with announcement volume spikes); dividend payers have
+        adj_close ≠ close.
+      - SEC-shaped payloads:
+          8-K item 2.02 (85% of firms)
+          10-Q with direct quarters, prior-year comparatives (10% restated by
+            a cent) and YTD values (6M/9M)
+          10-K with full-year values only (forces derived Q4)
+          dei shares per filing
+          revenue, net income, YTD OCF, assets
+      - Edge cases: company 3 delists mid-sample; companies 5 and 17 split
+        2:1 (vendor-style adjusted history + a split event + a share-count
+        jump); the last company is a SPAC (SIC 6770); the second-to-last
+        files only 6-Ks (ADR).
+
+build_demo_database pushes everything through parse_submissions,
+parse_companyfacts, refresh_processed and rebuild_earnings_events: the same
+code as real data.
+
+================================================================================
+19. STREAMLIT APPLICATION (app/)
+================================================================================
+
+main.py
+  set_page_config(wide); configure logging; CSS; st.navigation with three
+  groups (Monitor, Research, System); sidebar data-mode toggle, DB name and
+  paper status badges; nav.run().
+
+state.py
+  * settings() cached in session_state.
+  * data_mode() defaults to REAL if real prices exist, else DEMO.
+  * db_path() runs init_db once per path.
+  * q(sql, params): st.cache_data keyed by (db, sql, params, data_version), so
+    caches invalidate automatically when data is rebuilt.
+  * q_live(): uncached reads for fast-changing paper and risk tables.
+  * signals(cfg): st.cache_data(max_entries=8) keyed by (db, cfg JSON,
+    data_version).
+  * strategy_cfg() / set_strategy_cfg(): one StrategyConfig per data mode in
+    session_state, shared across pages.
+
+charts.py: dataviz rules
+  * The categorical slot order is fixed: strategy = slot 1 (blue), IWM = slot 2
+    (orange), gross = slot 3 (aqua), ...
+  * Dark and light hex steps are chosen from st.context.theme.type (validated
+    palette; not an automatic flip).
+  * Status colours (good, warning, serious, critical) are reserved for risk
+    and limit states.
+  * Diverging = blue ↔ red with a gray midpoint (correlation heatmap, P&L
+    bars).
+  * 2 px lines, 4 px rounded bar ends, recessive grid, unified x-hover with
+    spikes, legend only when there are >= 2 series, a single y-axis per chart.
+
+Pages
+  Pages only orchestrate library calls. Long actions show st.progress fed by
+  the library's progress_cb. Every page shows the DEMO or REAL banner.
+  Informational secondary values are folded into metric values ("net / gross")
+  rather than delta arrows.
+
+================================================================================
+20. LOGGING AND OBSERVABILITY
+================================================================================
+
+  * Logger namespace "pead.*". Console format plus logs/pead.jsonl (one JSON
+    object per record, with an optional "context" dict).
+  * attach_db_sink(db) adds DuckDBLogHandler (INFO+) -> system_logs, with a
+    re-entrancy guard; failures to log never raise.
+  * pipeline_runs = step-level audit; data_quality_checks = check history;
+    risk_events = risk audit; experiment_ledger = research audit;
+    paper_trading_orders/fills = trading audit.
+
+================================================================================
+21. TEST SUITE (tests/)
+================================================================================
+
+Run: python run.py test (pytest, ~75 s, 61 tests, no network).
+
+Fixture: conftest.demo_db is a session-scoped 70-company synthetic database
+(2014–2021) built through the real ingestion path. demo_db_copy is a writable
+per-test copy.
+
+test_signals_unit.py
+  SUE formula; minimum history; missing q−4; zero-dispersion floor; current
+  quarter excluded from history; Q4 = FY − 9M; a YTD prior filed later is not
+  used; restatements hidden until filed; quarter_number with 52/53-week years;
+  8-K vs periodic timestamps and the EPS-source flag; late prior-quarter 8-K
+  assignment.
+
+test_timing_costs_sizing_risk.py
+  DST-aware timing classes; AMC not tradable at the same open; composite entry
+  at day0+2; BMO conservative vs same-day; weekend day0; holidays; calendar
+  navigation; cost formula; explicit spread assumption; linear multiplier;
+  inverse-vol proportionality; 4% cap; ADV cap; sector cap; maximum holdings
+  and cash; drawdown triggers and hysteresis; reconciliation halt; Sharpe
+  pause; drawdown metric; partial-bar removal.
+
+test_integration.py
+  Entry open > availability for every signal; entry after the EAR window; EAR
+  equals a manual recomputation; restatement injection (filed in 2099) leaves
+  SUE unchanged; standardisation leakage (truncated == full); backtest
+  causality (a longer run leaves the earlier equity unchanged); accounting
+  identity (equity = cash + positions, final equity = initial + Σ trade P&L,
+  cash >= 0, caps respected); cost-stress monotonicity; idempotent event
+  rebuild and upsert; paper idempotency and reconciliation; paper == backtest;
+  reconciliation mismatch -> HALTED; walk-forward separation (train end +
+  holding + 5 <= test start); ledger tamper detection; the human-approval gate;
+  unavailable features raise.
+
+test_ui_pages.py
+  streamlit.testing AppTest executes every page on the fixture DB; no
+  exceptions allowed.
+
+================================================================================
+22. POINT-IN-TIME GUARANTEES: AUDIT MAP
+================================================================================
+
+  Risk                                  Where it is prevented / detected
+  ------------------------------------  ---------------------------------------
+  Trading before the announcement       calendar.signal_timeline; simulation
+                                        guard; DB check
+                                        signal_entry_before_available; test
+  Using T+1 close before T+1 is over    composite entry = day0+2; EAR NaN if
+                                        day0+1 > the last real session
+  Restated EPS in history               versions + sweep line (available_time
+                                        < event); restatement-injection test
+  Q4 from a 9M figure not yet public    quarterize_facts prior.filed <=
+                                        row.filed; unit test
+  z-scores using future announcements   trailing window (D−W, D]; leakage test
+  Market cap from future shares         merge_asof on filed_date + 1 day;
+                                        strict mode; approximate mode flagged
+  Partial intraday bars                 drop_incomplete_session; unit test
+  Next-earnings exit using actual date  projection from the prior-year
+                                        announcement only
+  Backtest peeking forward              causality test (extended end date)
+  Walk-forward train/test overlap       embargo = holding + 5 sessions; test
+  Holdout reuse                         run_holdout one-shot check via ledger
+  Survivorship                          NOT preventable with free data -> caveat
+                                        on every real run + forward snapshots
+  Current-metadata security types       caveat (not point-in-time)
+
+================================================================================
+23. PERFORMANCE CHARACTERISTICS (Apple Silicon, demo DB with 250 cos.)
+================================================================================
+
+  build demo DB (250 companies, ~930k price rows)      ~40 s
+  price_features SQL rebuild                           ~1–5 s
+  compute_event_base (~17k events)                     ~3–5 s (then cached)
+  standardize                                          < 1 s
+  12-year backtest                                     ~10 s
+  walk-forward (6 configs × ~11 years)                 ~4 min
+  hypothesis validation                                ~35 s
+  real collection, 25 companies                        ~2 min (screen ≈ 100 s)
+
+  Hot spots: the per-session Python loop in process_session and MarketPanel
+  loading per run. Both are fine for MVP scale. See section 24 for
+  parallelisation.
+
+================================================================================
+24. EXTENSION GUIDE
+================================================================================
+
+Add a new XBRL metric
+  Append to METRIC_TAGS (tag priority list). It flows into
+  quarterly_financials on the next companyfacts fetch.
+
+Add a research feature
+  1. Write fn(ctx) -> Series indexed by event_id, using only _pit_values or
+     versions with available_time < the event (or price data observable by
+     the entry decision).
+  2. Register a FeatureSpec in FEATURES. It becomes selectable in the UI and
+     testable by the validation pipeline.
+
+Promote a validated feature into the live composite
+  After human approval, pass extra={"col": weight} to standardize. The cleanest
+  route is adding the feature column in compute_event_base and an
+  "extra_signals" dict to StrategyConfig, which the paper engine and backtester
+  then share automatically.
+
+IC-weighted composite
+  Estimate the weights quarterly from trailing ICs (purged, from the ledger's
+  validation results) and feed them as standardize weights.
+
+Broker integration
+  * Implement paper_trading/simulator.BrokerAdapter (submit, fills_since,
+    positions).
+  * Create a LiveEngine that reuses PEADStrategy.decide for orders, writes
+    broker fills into the same fill ledger with simulated = FALSE, and runs
+    reconcile() against broker positions; mismatch -> HALTED.
+
+New data vendor (delisted securities)
+  Write a collector producing daily_prices / corporate_actions rows (with
+  delisting returns as a final bar) and set data_mode metadata. data_caveats
+  will drop the survivorship warning only if you change its logic. Do so
+  deliberately.
+
+Schema change
+  Append (version, description, sql) to MIGRATIONS. Never edit earlier
+  entries.
+
+Speed up walk-forward
+  Run the grid configs of each fold in a ProcessPoolExecutor (each worker opens
+  its own read-only DuckDB connection; DuckDB allows multiple read-only
+  connections), and cache MarketPanel across runs that share the same ticker
+  set.
+
+================================================================================
+25. KNOWN TECHNICAL DEBT
+================================================================================
+
+  * Gross equity is net + cumulative costs (it ignores the compounding of
+    costs).
+  * Positions are not rebalanced between entry and exit (by design for the
+    MVP; weights drift).
+  * Fama–MacBeth without Newey–West; the DSR variance fallback; a small
+    walk-forward grid.
+  * The universe screen uses current market cap (buffered) to choose which
+    companies to collect at all.
+  * The SIC-based sector map is approximate; ADR/SPAC/fund flags use current
+    metadata.
+  * The DuckDB lock retry (~30 s) can surface "Could not open DuckDB" in the
+    UI if a very long write runs concurrently; the pipeline batches writes to
+    keep locks short.
+  * data_quality_checks.signal_entry_before_available uses 13:30 UTC as the
+    earliest possible open (EDT), a conservative bound that could only produce
+    false positives with bmo_same_day_entry in winter.
+  * LightGBM is listed for future ML signal combination but is not used yet.
