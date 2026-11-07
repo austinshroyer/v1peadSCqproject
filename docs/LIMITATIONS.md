@@ -59,3 +59,15 @@ broker, no partial fills, no short selling, no intraday execution.
 
 **Demo mode** uses synthetic data with an *injected* post-earnings drift. It demonstrates the machinery; its
 performance numbers mean nothing about real markets.
+
+**Stochastic discovery (S-ADE).**
+- Every formula it reports was selected from many tried on the same discovery period, so its in-sample and inner
+  out-of-sample statistics are biased upward. Only the validation centre adjusts for this, using:
+  - Benjamini–Hochberg across every scored candidate
+  - a Deflated Sharpe over all trials
+  - null-search calibration
+  - the one-shot two-year holdout
+- With R null searches, the null-calibration p-value cannot fall below about 1/(R+1).
+- IC t-statistics use an overlap adjustment, not a full Newey–West correction.
+- Time-series operators move in earnings events (about quarters); daily windows enter only as windowed variables.
+- An "approved" status is a registry record. Formulas are not wired into paper trading automatically.

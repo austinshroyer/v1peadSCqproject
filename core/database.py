@@ -257,6 +257,76 @@ CREATE TABLE IF NOT EXISTS fmp_delisted (
 CREATE TABLE IF NOT EXISTS api_usage (source VARCHAR, day DATE, calls INTEGER, PRIMARY KEY (source, day));
 """,
     ),
+    (
+        3,
+        "Stochastic Alpha Discovery Engine (S-ADE) tables",
+        r"""
+-- one row per discovery / null / validation run (control = UI pause/resume/terminate requests)
+CREATE TABLE IF NOT EXISTS discovery_runs (
+    run_id VARCHAR PRIMARY KEY, mode VARCHAR, status VARCHAR, control VARCHAR, is_null BOOLEAN DEFAULT FALSE,
+    null_kind VARCHAR, dataset_name VARCHAR, dataset_hash VARCHAR, data_version VARCHAR, config_json VARCHAR,
+    seed BIGINT, started_at TIMESTAMP, finished_at TIMESTAMP, heartbeat_at TIMESTAMP, generations_done INTEGER,
+    n_evaluated INTEGER, n_new_trials INTEGER, n_duplicates INTEGER, eval_seconds DOUBLE, message VARCHAR,
+    pid INTEGER, estimate_json VARCHAR, summary_json VARCHAR);
+
+-- every candidate ever generated (never deleted); status is the current lifecycle pointer,
+-- its full history lives in discovery_events
+CREATE TABLE IF NOT EXISTS candidate_signals (
+    candidate_id VARCHAR PRIMARY KEY, run_id VARCHAR, generation INTEGER, origin VARCHAR, expr_hash VARCHAR,
+    rank_key VARCHAR, signal_hash VARCHAR, sexpr VARCHAR, formula VARCHAR, horizon INTEGER, variables VARCHAR,
+    operations VARCHAR, n_nodes INTEGER, depth INTEGER, complexity DOUBLE, valid BOOLEAN, invalid_reason VARCHAR,
+    duplicate_of VARCHAR, predictive DOUBLE, novelty DOUBLE, stability DOUBLE, simplicity DOUBLE,
+    independence DOUBLE, oos_ic DOUBLE, oos_ic_t DOUBLE, ic_insample DOUBLE, incremental_oos_ic DOUBLE,
+    net_top_quintile DOUBLE, coverage DOUBLE, pareto_rank INTEGER, niche VARCHAR, status VARCHAR,
+    retirement_reason VARCHAR, is_null BOOLEAN DEFAULT FALSE, random_seed BIGINT, eval_seconds DOUBLE,
+    created_at TIMESTAMP);
+CREATE INDEX IF NOT EXISTS idx_cand_run ON candidate_signals(run_id);
+CREATE INDEX IF NOT EXISTS idx_cand_hash ON candidate_signals(signal_hash);
+
+CREATE TABLE IF NOT EXISTS expression_trees (
+    candidate_id VARCHAR PRIMARY KEY, expr_hash VARCHAR, sexpr VARCHAR, tree_json VARCHAR, horizon INTEGER);
+
+CREATE TABLE IF NOT EXISTS candidate_generations (
+    run_id VARCHAR, generation INTEGER, created_at TIMESTAMP, n_population INTEGER, n_offspring INTEGER,
+    n_valid INTEGER, n_duplicates INTEGER, n_new_trials INTEGER, n_mutations INTEGER, n_crossovers INTEGER,
+    n_immigrants INTEGER, n_failed_variation INTEGER, best_predictive DOUBLE, median_predictive DOUBLE,
+    mean_novelty DOUBLE, diversity DOUBLE, mean_complexity DOUBLE, archive_size INTEGER, elite_cells INTEGER,
+    novelty_threshold DOUBLE, n_interesting INTEGER, survivors_json VARCHAR, stats_json VARCHAR,
+    elapsed_seconds DOUBLE, PRIMARY KEY (run_id, generation));
+
+CREATE TABLE IF NOT EXISTS candidate_mutations (
+    child_id VARCHAR, parent_id VARCHAR, run_id VARCHAR, generation INTEGER, mutation_type VARCHAR,
+    created_at TIMESTAMP);
+
+CREATE TABLE IF NOT EXISTS candidate_crossovers (
+    child_id VARCHAR, parent_a VARCHAR, parent_b VARCHAR, run_id VARCHAR, generation INTEGER, detail VARCHAR,
+    created_at TIMESTAMP);
+
+CREATE TABLE IF NOT EXISTS candidate_fingerprints (
+    candidate_id VARCHAR PRIMARY KEY, dataset_hash VARCHAR, fingerprint_json VARCHAR, niche VARCHAR);
+
+CREATE TABLE IF NOT EXISTS candidate_evaluations (
+    evaluation_id VARCHAR PRIMARY KEY, candidate_id VARCHAR, run_id VARCHAR, dataset_hash VARCHAR,
+    horizon INTEGER, period VARCHAR, objectives_json VARCHAR, metrics_json VARCHAR, created_at TIMESTAMP);
+
+CREATE TABLE IF NOT EXISTS novelty_archive (
+    archive_id VARCHAR PRIMARY KEY, candidate_id VARCHAR, run_id VARCHAR, dataset_hash VARCHAR,
+    archive_type VARCHAR, niche VARCHAR, niche_label VARCHAR, quality DOUBLE, novelty DOUBLE, generation INTEGER,
+    is_null BOOLEAN DEFAULT FALSE, inserted_at TIMESTAMP);
+
+CREATE TABLE IF NOT EXISTS validation_results (
+    validation_id VARCHAR PRIMARY KEY, candidate_id VARCHAR, attempt INTEGER, stage VARCHAR, passed BOOLEAN,
+    required BOOLEAN, reason VARCHAR, details_json VARCHAR, experiment_id VARCHAR, created_at TIMESTAMP);
+
+CREATE TABLE IF NOT EXISTS null_experiments (
+    null_id VARCHAR PRIMARY KEY, kind VARCHAR, run_id VARCHAR, created_at TIMESTAMP, description VARCHAR,
+    limitations VARCHAR, config_json VARCHAR, summary_json VARCHAR);
+
+CREATE TABLE IF NOT EXISTS discovery_events (
+    event_id VARCHAR PRIMARY KEY, run_id VARCHAR, candidate_id VARCHAR, created_at TIMESTAMP, kind VARCHAR,
+    actor VARCHAR, payload_json VARCHAR);
+""",
+    ),
 ]
 
 CORE_TABLES = [

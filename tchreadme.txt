@@ -10,7 +10,7 @@ This document covers:
   * the data flow from HTTP request to dashboard pixel
   * the point-in-time rules and where they are enforced
   * the simulation loop that backtests and paper trading share
-  * the research layer
+  * the research layer (hypothesis lab and the stochastic discovery engine)
   * operational behaviour (idempotency, locking, recovery)
   * the test strategy
   * the design decisions behind all of the above, and how to extend the system
@@ -46,6 +46,7 @@ CONTENTS
  24. Extension guide
  25. Known technical debt
  26. Vendor data: Financial Modeling Prep (CapEdge)
+ 27. Stochastic Alpha Discovery Engine (genetic programming, novelty search)
 
 ================================================================================
 1. DESIGN PRINCIPLES
@@ -290,15 +291,17 @@ app/components/config_form.py
     Full StrategyConfig form.
 app/pages/*.py
     overview, market_earnings, portfolio, paper_trading_page, risk_management,
-    strategy_research, ai_research_page, settings.
-    (Two page files carry a _page suffix so they cannot shadow the
-    paper_trading and ai_research packages when Streamlit executes them as
+    strategy_research, ai_research_page, stochastic_discovery_page, settings.
+    (Three page files carry a _page suffix so they cannot shadow the
+    paper_trading, ai_research and stochastic_discovery packages when Streamlit runs them as
     scripts.)
 
 tests/
     conftest.py (session fixture: 70-company synthetic DB),
     test_signals_unit.py, test_timing_costs_sizing_risk.py,
-    test_integration.py, test_ui_pages.py.
+    test_integration.py, test_ui_pages.py, test_fmp.py, test_sade.py.
+stochastic_discovery/
+    Stochastic Alpha Discovery Engine (see section 27 for the module map).
 scripts/
     run_daily.sh (cron/launchd wrapper), install_schedule.sh (launchd plist or
     cron line).
@@ -1187,7 +1190,7 @@ Pages
 21. TEST SUITE (tests/)
 ================================================================================
 
-Run: python run.py test (pytest, ~90 s, 77 tests, no network).
+Run: python run.py test (pytest, ~3 min, 117 tests, no network; 39 of them cover S-ADE, see 27.11).
 
 Fixture: conftest.demo_db is a session-scoped 70-company synthetic database
 (2014–2021) built through the real ingestion path. demo_db_copy is a writable
@@ -1487,3 +1490,425 @@ Not yet verified live
   the real server for authentication and error handling. Successful-response
   parsing is tested against FMP's documented sample payloads. Run the FMP
   step once with a real key and check the Sources tab.
+
+================================================================================
+27. STOCHASTIC ALPHA DISCOVERY ENGINE (stochastic_discovery/)
+================================================================================
+
+Purpose
+  Find relationships nobody hypothesised. The engine builds random typed
+  expression trees, evolves them with genetic programming under several
+  objectives at once (including novelty), archives unusual behaviour, and
+  validates survivors skeptically.
+  It never trades. It shares the experiment ledger, the forward-label
+  definition, the cost model, the BacktestEngine and the Deflated Sharpe with
+  the rest of the system. It is independent of the Streamlit UI and of the
+  PEAD strategy code: it only calls their public functions.
+
+27.1 Module map
+  config.py                DiscoveryConfig; mode_preset(exploratory |
+                           evolutionary | validation)
+  expressions/
+    context.py             EvalContext; build_prev_idx (company event
+                           history); CrossSection (trailing calendar windows)
+    operators.py           Operator dataclass + REGISTRY (53 operators). Each
+                           declares arg types, return type, legal parameter
+                           values, a vectorised fn, a format string, cost and
+                           required variables. apply() sanitises output
+                           (inf -> NaN, clip ±1e9).
+    expression_tree.py     Node and Expression (tree + horizon gene). Canonical
+                           S-expression, infix formula, JSON, metrics,
+                           complexity().
+    grammar.py             Typed random construction (full / grow / ramped),
+                           category-balanced sampling, validate().
+    parser.py              S-expression -> tree. Token grammar only: unknown
+                           operators, parameters or tokens raise ParseError.
+                           Nothing is ever eval'd.
+    evaluator.py           Recursive vectorised evaluation with a bounded LRU
+                           memo keyed by subtree S-expression.
+    simplifier.py          Safe rewrites to a fixed point, plus rank_key()
+                           (strips strictly monotone root transforms) for
+                           duplicate detection.
+  integration/
+    variable_registry.py   VarSpec list (57 variables): category, source,
+                           calculation, lookback, family/window, dtype;
+                           coverage_table(); FORBIDDEN_PREFIXES.
+    dataset.py             Dataset (variables, labels, label ends, residual
+                           labels, eval mask, months, costs, reference
+                           signals, regimes, holdout boundary). Gives out
+                           discovery_rows(h) and holdout_rows(h) separately.
+    data_adapter.py        load_dataset / build_dataset from DuckDB. Disk
+                           cache keyed by dataset version, data_version and
+                           StrategyConfig hash.
+    synthetic.py           Planted and null benchmark datasets.
+    backtest_adapter.py    Augmented-composite backtests with the existing
+                           BacktestEngine.
+    ai_adapter.py          factual_report() (deterministic) and llm_interpret()
+                           (Claude; output stored as an event, labelled
+                           speculative).
+  evaluation/
+    predictive_metrics.py  HorizonView, month ranks, monthly IC (bincount),
+                           walk_forward (purge + embargo), t-stats,
+                           overlap factor.
+    candidate_evaluator.py compute_signal (integrity + behavioural hash) and
+                           score (objectives, metrics, 27-d fingerprint,
+                           niche).
+  novelty/                 novelty_search.py (pairwise distances, kNN novelty,
+                           diversity); archive.py (NoveltyArchive + MAP-Elites
+                           grid).
+  fitness/pareto.py        Non-dominated sort, crowding distance,
+                           nsga2_select.
+  engine/
+    variation.py           10 mutation operators and subtree crossover.
+    selection.py           Crowded / novelty tournaments; survivors().
+    parallel.py            BatchEvaluator (serial, or a spawn
+                           ProcessPoolExecutor that receives the pickled
+                           dataset once).
+    discovery_engine.py    DiscoveryEngine.run(): the loop, dedup, archive,
+                           persistence, control, budget.
+  validation/
+    stats.py               Block bootstrap, permutation test, BH/BY,
+                           Bonferroni, IC-stream DSR.
+    pipeline.py            validate() (stages 1–8), holdout_test(),
+                           validate_candidate() and run_holdout() (registry
+                           integrated).
+    null_experiments.py    NULL_KINDS, null_dataset(), run_null_experiment(),
+                           summarize().
+  registry/
+    store.py               All DuckDB reads and writes (one transaction per
+                           generation), trial_counts().
+    lifecycle.py           Statuses, allowed transitions, the human-only gate.
+  runner.py                estimate_cost, launch_background (detached
+                           subprocess), run_queued, stale_runs.
+  benchmark.py             run_benchmark (planted and null synthetic).
+  app/pages/stochastic_discovery_page.py
+                           The UI. It has the _page suffix for the usual
+                           package-shadowing reason.
+
+27.2 Observation unit and point-in-time contract
+  Row = one earnings event with a decision date (core.signals.build_signals).
+  Rows are sorted by (decision_date, available_time).
+  Variables are decision-time information only:
+    * Event variables come from the PIT event table (SUE uses only filings
+      accepted before the announcement).
+    * Price-window variables come from DAILY_SQL: trailing ROWS windows over
+      price_features, joined with an ASOF join on date <= decision_date and
+      at most 7 days stale.
+    * Market variables come from IWM via BENCH_SQL with the same ASOF rule.
+      The regime median uses only the previous 252 sessions.
+    * Announcement variables (rel_volume, gap, day returns) use day −1..+1
+      prices, all at or before the decision close.
+  Time-series operators read through prev_idx[k-1, i], the k-th previous event
+  of the same CIK by decision order, so they cannot see later events.
+  Cross-sectional operators use CrossSection. For row i the population is the
+  in-universe events with decision date in (d_i − 90 days, d_i]. Same-day
+  events are mutually visible because they are all known at that close.
+  Means and stds come from cumulative sums; ranks come from a per-date
+  searchsorted over the sorted window.
+  Labels (labels[h], label_end[h], resid[h]) are NOT in ctx.variables, so no
+  operator can reach them. FORBIDDEN_PREFIXES is asserted in tests.
+  Tests:
+    * future price rows ×3 → earlier events' variables are unchanged
+    * future values altered → past cs_rank is unchanged
+    * lag reads only the same company's past
+
+27.3 Periods
+  holdout_start = last eligible decision date − 2 years (HOLDOUT_YEARS, as in
+  the AI Research Lab).
+  discovery_rows(h) = eligible rows with a finite label and
+  label_end[h] < holdout_start − embargo (7 calendar days ≈ 5 sessions).
+  Evolution, novelty, fingerprints and validation stages 1–8 call
+  discovery_rows / view(ds, h) only.
+  holdout_rows is called only by holdout_test(). A test monkeypatches it to
+  raise during a full engine run plus validate(). A second test changes
+  holdout labels and asserts an identical search outcome.
+
+27.4 Candidate evaluation
+  compute_signal
+    1. Evaluate the tree (memoised).
+    2. Integrity on the discovery rows: coverage >= 50 %, >= 8 distinct
+       values, no single value covering > 90 %, finite std.
+    3. Behavioural hash:
+       a. integer mid-ranks v = 2·rank − 1
+       b. mirrored to a canonical orientation (sign of the dot product with a
+          fixed pseudo-random vector)
+       c. quantised to 200 levels, SHA-1, + "@horizon"
+       A formula and its negative, or any rank-equivalent rewrite, share the
+       hash exactly.
+  score (HorizonView for the candidate's horizon)
+    * Within-month percentile ranks of signal, label and residual label (the
+      label is re-ranked among rows where the signal exists, for an exact
+      Spearman).
+    * Monthly IC via bincount moments; months with < 10 observations -> NaN.
+    * Walk-forward
+      - K = 4 month folds.
+      - For fold k >= 1 the training months are earlier months whose
+        max(label_end) < first test day − embargo. This is the purge.
+      - direction = sign(mean train IC); OOS IC = direction × test IC.
+      - predictive = mean(OOS IC) / (sd/√n) / √(h/21). The last factor is the
+        overlap adjustment.
+    * Incremental IC: the same procedure on labels residualised on the
+      composite (per-month OLS, computed within each month only).
+    * OOS quintiles: rows whose month has a known out-of-sample direction;
+      top = signed rank > 0.8. net = mean(label − round-trip cost), where the
+      cost is backtesting.costs.estimate_cost × 2 for a notional of
+      initial_capital × max_position_weight.
+    * stability = ½ · share of folds positive + ½ · share of years positive
+      (full-period sign).
+    * independence = 1 − max |pooled within-month rank corr| with SUE, EAR and
+      the composite.
+    * Fingerprint (27 dims, each squashed to about [−1, 1] with tanh, all
+      direction-normalised):
+        6  correlations with SUE, EAR, composite, log_mcap, vol_60d, ret_60d
+        5  IC at h = 5, 10, 20, 40, 60
+        3  IC in small, mid, large (PIT size terciles)
+        4  IC in high- and low-vol, bull and bear regimes
+        1  sector IC dispersion
+        5  quintile profile of month-demeaned labels
+        3  skew, kurtosis, mode share
+    * niche = (SUE dependence, vol tilt, best size tercile, best horizon band,
+      regime dependence), each with 3 bins.
+
+27.5 The evolution loop (DiscoveryEngine.run)
+  gen 0
+    * Optional archive seeds (evolutionary mode), then ramped random trees.
+    * Every child is simplified, validated, and checked for uniqueness by
+      rank_key against all keys seen in the run.
+  Evaluate
+    * BatchEvaluator in batches of batch_size.
+    * Results are consumed in submission order, so parallel runs are
+      deterministic (tested).
+    * A result whose hash was already scored in this run, or in a previous
+      real run on the same dataset_hash (prior), becomes a duplicate. It takes
+      the original's objectives and fingerprint, is marked
+      duplicate_of + retired, and is NOT a new trial.
+  Novelty
+    kNN (k = 10) over population ∪ archive (all prior real runs) ∪ fingerprints
+    of the REFERENCE_SIGNALS (SUE, EAR, composite, SUE × size, SUE × vol,
+    announcement volume, momentum).
+  Archive
+    * NoveltyArchive.consider: novelty >= threshold (up to 10 per generation;
+      the threshold ×1.1 when full, ×0.95 when empty).
+    * MAP-Elites replaces a niche's elite when quality (predictive) is higher,
+      or equal and simpler. The displaced elite keeps its row, and an
+      elite_displaced event is logged.
+  Statuses
+    * evaluated → interesting (t >= interesting_t, net top quintile > 0,
+      stability >= .6, incremental OOS IC > 0)
+    * else novelty_archived if archived
+    * invalid or duplicate → retired, with the reason
+  Generations 1..G
+    1. Check control (pause loops on a 1 s poll; terminate breaks) and the
+       budget (max_evaluations, max_minutes).
+    2. Parents: crowded tournament (or novelty_tournament / random) over valid
+       non-duplicates.
+    3. Crossover with p_c (both children kept), then mutation with p_m.
+       Clones are always mutated.
+    4. Unique children fill population_size − immigrants; the rest are fresh
+       random immigrants.
+    5. Evaluate, then recompute novelty over population + offspring.
+    6. survivors(): round(novelty_weight·N) slots by novelty, the rest by
+       NSGA-II; elite_count best-predictive candidates are forced in.
+    7. Persist: candidates, trees, evaluations, fingerprints, mutations,
+       crossovers, archive rows, events, the generation row and Pareto ranks
+       in ONE transaction. Then one ledger row (kind sade_generation).
+  Summary
+    best 10, a parsimony pick (minimum complexity within 0.5 t of the best),
+    every scored predictive value (for nulls / BH), archive sizes, timing.
+  Reproducibility
+    A single numpy Generator(seed) drives every draw. Same seed + same dataset
+    + same archive state → identical candidates and metrics (tested). Each
+    candidate row stores the run seed; its tree_json reproduces the
+    evaluation exactly (tested).
+
+27.6 Validation pipeline (validation/pipeline.py)
+  validate(ds, expr, family_t, n_trials, null_maxima, min_null_runs, db, ...)
+    1 integrity          re-runs compute_signal.
+    2 preliminary        |in-sample IC t| >= 2.
+    3 purged_walk_forward
+                         5 folds (separate from the 4 inner folds); >= 3
+                         positive and OOS t >= 2; folds and purge counts
+                         reported.
+    4 stability          years >= 60 %; size/regime IC >= −.02; sectors
+                         >= 50 % positive (sectors with >= 50 observations).
+    5 cost_stress        OOS top quintile net of 1×/2×/3× costs; with a db,
+                         augmented_backtests():
+                           - composite + candidate with weight 0.5, through
+                             core.signals.standardize(extra=...)
+                           - BacktestEngine on the dev period
+                           - 1× persisted as kind sade_candidate, 2× not
+                             persisted
+                         The 2× run must be profitable.
+    6 incrementality     max |ρ| < .7, and monthly Fama–MacBeth of label ranks
+                         on (composite rank, candidate rank); overlap-adjusted
+                         t >= 2.
+    7 deflated_sharpe    backtesting.validation.deflated_sharpe on the
+                         augmented daily returns:
+                           - n_trials = store.trial_counts().total (all
+                             scored S-ADE candidates + hypothesis trials)
+                           - prior Sharpes from earlier validations
+                         Without a db: ic_deflated_sharpe on the OOS IC
+                         stream, with the cross-trial variance from the
+                         family t-stats.
+    8 multiple_testing   all four required:
+                           - one-sided p of the OOS t <= the BH threshold over
+                             the family (every scored candidate + this one)
+                           - block bootstrap CI lower bound > 0 (block =
+                             ceil(h/21) + 1 months)
+                           - within-month permutation p < .05 (300 perms)
+                           - null calibration: >= min_null_runs (3) null
+                             searches, and the OOS t beats the max of every
+                             null search's best
+                         BY threshold and Bonferroni are reported.
+  validate_candidate()
+    Moves the status to under_validation. Builds the family from the DB
+    (excluding null runs), the null maxima from null_experiments, and the
+    trial count. Stores one validation_results row per stage (attempt n) plus
+    one ledger row (sade_validation). On failure the status becomes
+    validation_failed; on success it stays under_validation and logs
+    holdout_unlocked.
+  run_holdout()
+    Refuses when:
+      * any holdout row exists (one-shot)
+      * the latest attempt has a failed required stage
+      * the status is not under_validation
+      * the actor is empty, system, engine or llm
+    Otherwise holdout_test: IC on holdout_rows with the DISCOVERY-fitted
+    direction, plus augmented vs base backtests from holdout_start to the last
+    session. Pass = IC > 0 and augmented Sharpe >= base. Records the result
+    and moves the status to validation_passed or validation_failed.
+  Lifecycle
+    paper_trading and approved_for_live_consideration need a named human and
+    the right predecessor. They are registry states only: nothing wires them
+    into the paper account.
+
+27.7 Null experiments
+  null_dataset(ds, kind, seed) returns a Dataset copy (variables shared and
+  read-only):
+    label_permutation  shuffle labels across eligible rows within each month
+                       (the same permutation for all horizons); residual
+                       labels recomputed
+    block_shuffle      the same within calendar quarters
+    circular_shift     rotate the date-ordered label vector by >= one year of
+                       rows
+    random_inputs      permute every variable within each month (labels
+                       intact)
+    synthetic_null / synthetic_planted   synthetic.build_synthetic
+  run_null_experiment
+    1. Runs DiscoveryEngine with is_null = True (rows flagged, excluded from
+       all real views, trial counts and archives) and seed = cfg.seed + seed.
+    2. summarize():
+       - max predictive and share of t > 2
+       - quantiles, n interesting
+       - for the top 5: statistical-stage pass count (walk-forward, stability,
+         cost, incrementality, BH, bootstrap, permutation)
+    3. Stores a null_experiments row with its description and limitations,
+       plus one ledger row (sade_null).
+  compare_real_vs_null(): real search maxima vs null maxima (shown in the
+  Validation centre).
+
+27.8 Schema (migration 3)
+  discovery_runs        run_id, mode, status, control (run|pause|terminate),
+                        is_null, null_kind, dataset hash and version,
+                        config_json, seed, timestamps and heartbeat, counters,
+                        pid, estimate_json, summary_json
+  candidate_signals     one row per generated candidate:
+                          - identity, lineage origin, hashes, sexpr, formula,
+                            horizon, variables, operations, size and
+                            complexity
+                          - validity and duplicate_of
+                          - the five objectives and headline metrics
+                          - Pareto rank, niche, status, retirement_reason,
+                            is_null, random_seed, timing
+  expression_trees      candidate_id → tree_json (exact reconstruction)
+  candidate_generations per-generation stats, survivors_json, stats_json
+  candidate_mutations   child, parent, mutation_type
+  candidate_crossovers  child, parent_a, parent_b, detail
+  candidate_fingerprints candidate_id, dataset_hash, fingerprint_json, niche
+  candidate_evaluations full metrics_json / objectives_json per scored
+                        candidate
+  novelty_archive       append-only archive rows (novelty | map_elites), niche
+                        label, quality, novelty
+  validation_results    candidate, attempt, stage, passed, required, reason,
+                        details_json, ledger experiment_id
+  null_experiments      kind, run_id, description, limitations, config,
+                        summary
+  discovery_events      status changes (with from/to), elite displacement,
+                        run control, archive seeding, LLM explanations,
+                        holdout unlock
+  experiment_ledger     (shared) kinds sade_generation, sade_validation,
+                        sade_holdout, sade_null.
+                        ai_research.experiment_ledger.trial_count excludes
+                        sade_* kinds; S-ADE counts its own trials per scored
+                        candidate.
+  Never deleted. Status is a pointer whose history lives in discovery_events.
+
+27.9 Operations
+  * UI launch → runner.launch_background: inserts a queued run, then
+    Popen([python, run.py, discover, --run-id, ...], start_new_session=True,
+    log in logs/<run_id>.log).
+  * The UI writes control; the engine polls it between generations.
+  * stale_runs() flags runs whose pid is gone, and the UI offers "Mark as
+    failed".
+  * The dataset cache lives at data/cache/sade/dataset_<db>_<key>.pkl
+    (git-ignored, self-written pickles only).
+  * Short-lived DuckDB connections: one write transaction per generation.
+  * Performance on the demo DB (17.5k events, 5.7k eligible):
+      - about 15 ms per candidate (signal about 5 ms, 5-horizon fingerprint
+        the rest)
+      - 900 evaluations in 16 s
+      - dataset build about 15 s, then cached
+  * Spawned workers add about 2–3 s of start-up and only pay off when
+    per-candidate cost is high.
+  * estimate_cost() times 20 random candidates and extrapolates.
+
+27.10 Design decisions
+  * Event-level, not daily-level, evaluation. It matches how the strategy
+    trades and keeps evaluation in milliseconds. Daily rolling windows enter
+    as windowed variables (families ret_*, vol_*, ma_dist_*, iwm_*); window
+    mutation moves between family members.
+  * Multi-objective, not weighted. NSGA-II keeps trade-offs visible.
+    Novelty enters twice: as an objective and as reserved survivor slots,
+    because Pareto selection alone is dominated by predictive gains on noise.
+  * The horizon is a gene, so the search can find short-horizon effects
+    without assuming 60 days. Horizon choice adds to the trial count.
+  * Rank-based ICs with learned direction make many rewrites equivalent; the
+    dedup layers exploit that so search effort is not wasted.
+  * The evaluator never sees the holdout, and the holdout needs a named human
+    and runs once. Null searches calibrate the search as a whole, which the
+    DSR or BH alone cannot.
+
+27.11 Tests (tests/test_sade.py, 39)
+  * grammar: generation, reproducibility, diversity
+  * evaluation: arithmetic, safe division, lag, ts_mean, surprise
+  * PIT: cs_rank, future-price perturbation of the real dataset
+  * parser: round-trip, rejects code
+  * variation: each mutation type, crossover limits including the
+    SUE×Momentum example
+  * dedup: structural, rank-equivalent, behavioural (negation)
+  * simplifier and complexity limits
+  * selection: NSGA-II sort and crowding, novelty slots
+  * metrics: IC vs scipy, purge and embargo accounting, fingerprints
+    direction-free, costs reduce returns, independence
+  * novelty: kNN, archive insertion of unprofitable outliers, MAP-Elites
+    displacement
+  * engine: reproducibility and monotone elitism
+  * benchmarks: planted recovery (top-10 rank corr with truth > 0.8), and a
+    null search with no validated discovery
+  * holdout: isolation trap, holdout-label invariance
+  * statistics: BH/BY, DSR vs trials, null marginals
+  * lifecycle gate
+  * DB: persistence, reconstruction, cross-run dedup, ledger chain intact
+  * workflow: validation and the one-shot human holdout
+  * UI: page render with runs
+
+27.12 Known limitations and next steps
+  See README "Stochastic Discovery → Limitations" and next-steps item 11. In
+  short:
+    * inner OOS months are reused by the search
+    * overlap-adjusted (not HAC) t-stats
+    * null p-value resolution is 1/(R+1)
+    * the 2-year holdout is short
+    * real data is survivor-biased
+    * there is no daily-frequency evaluation
+    * approved formulas are not wired into paper trading automatically

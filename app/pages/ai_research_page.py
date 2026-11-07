@@ -23,6 +23,11 @@ hyp = list_hypotheses(db)
 st.caption("No hypothesis – manual or LLM-generated – can enter a portfolio automatically. Promotion to paper trading "
            "or live consideration requires a named human approver, and only after the full validation sequence "
            "including the one-shot two-year holdout.")
+try:
+    st.page_link("pages/stochastic_discovery_page.py", label="Stochastic Discovery – genetic-programming search for "
+                 "relationships nobody hypothesised (shares this ledger and validation philosophy)", icon="🧬")
+except Exception:  # page registry unavailable (e.g. page rendered standalone)
+    st.caption("See also: Research → Stochastic Discovery.")
 c = st.columns(len(STATUSES))
 for i, s in enumerate(STATUSES):
     c[i].metric(s.replace("_", " "), int((hyp["status"] == s).sum()) if not hyp.empty else 0)

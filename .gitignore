@@ -13,3 +13,4 @@ logs/
 .pytest_cache/
 .DS_Store
 config/app_settings.json
+data/cache/

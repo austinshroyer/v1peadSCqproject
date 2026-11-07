@@ -35,11 +35,15 @@ def _clean(o):
 
 
 def trial_count(db_path: Path, hypothesis_id: str | None = None) -> int:
+    """Hypothesis-level trials. Stochastic-discovery bookkeeping rows (kind 'sade_*') are excluded here; the
+    discovery engine counts its own candidate trials (see stochastic_discovery.registry.store.trial_counts)."""
     with connect(db_path, read_only=True) as con:
         if hypothesis_id:
-            return int(con.execute("SELECT COUNT(*) FROM experiment_ledger WHERE hypothesis_id = ? AND kind <> 'note'",
+            return int(con.execute("SELECT COUNT(*) FROM experiment_ledger WHERE hypothesis_id = ? AND kind <> 'note' "
+                                   "AND kind NOT LIKE 'sade_%'",
                                    [hypothesis_id]).fetchone()[0])
-        return int(con.execute("SELECT COUNT(*) FROM experiment_ledger WHERE kind <> 'note'").fetchone()[0])
+        return int(con.execute("SELECT COUNT(*) FROM experiment_ledger WHERE kind <> 'note' "
+                               "AND kind NOT LIKE 'sade_%'").fetchone()[0])
 
 
 def record_experiment(db_path: Path, hypothesis_id: str | None, kind: str, feature_formula: str | None,

@@ -45,7 +45,9 @@ def main() -> None:
 
     p = argparse.ArgumentParser(description="PEAD small-cap research & paper-trading system")
     p.add_argument("command", nargs="?", default="app",
-                   choices=["app", "demo", "init", "collect", "daily", "backtest", "walkforward", "paper", "check", "test"])
+                   choices=["app", "demo", "init", "collect", "daily", "backtest", "walkforward", "paper", "check", "test",
+                            "discover", "discover-null", "sade-validate", "sade-holdout", "sade-estimate",
+                            "sade-benchmark"])
     p.add_argument("--demo", action="store_true", help="operate on the synthetic demo database")
     p.add_argument("--companies", type=int, default=250)
     p.add_argument("--max-companies", type=int)
@@ -57,6 +59,19 @@ def main() -> None:
     p.add_argument("--reset", action="store_true")
     p.add_argument("--start-date")
     p.add_argument("--port", default="8501")
+    # Stochastic Alpha Discovery Engine (S-ADE)
+    p.add_argument("--run-id", help="S-ADE: execute a queued run")
+    p.add_argument("--sade-mode", default="evolutionary", choices=["exploratory", "evolutionary"])
+    p.add_argument("--pop", type=int)
+    p.add_argument("--gens", type=int)
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--workers", type=int, default=1)
+    p.add_argument("--max-minutes", type=float)
+    p.add_argument("--null-kind", default="label_permutation")
+    p.add_argument("--runs", type=int, default=1)
+    p.add_argument("--candidate")
+    p.add_argument("--actor", default="")
+    p.add_argument("--config-json")
     a = p.parse_args()
 
     s = load_settings()
@@ -116,8 +131,69 @@ def main() -> None:
         from core.data_validation import run_all_checks
         for r in run_all_checks(db):
             print(f"{r.status:5s} {r.severity:8s} {r.name:40s} {r.n_issues:8d}  {r.detail}")
+    elif a.command in ("discover", "discover-null", "sade-validate", "sade-holdout", "sade-estimate", "sade-benchmark"):
+        init_db(db)
+        _sade(a, db, default_strategy_config(s))
     elif a.command == "test":
         sys.exit(subprocess.call([sys.executable, "-m", "pytest", "-q", str(ROOT / "tests")], cwd=ROOT))
+
+
+def _sade(a, db, strategy_cfg) -> None:
+    """Stochastic Alpha Discovery Engine commands (research only – nothing here trades)."""
+    import json
+
+    from stochastic_discovery.config import DiscoveryConfig, mode_preset
+    from stochastic_discovery.integration.data_adapter import load_dataset
+
+    prog = lambda m, f: print(f"[{f:5.0%}] {m}", flush=True)  # noqa: E731
+
+    def cfg_from_args():
+        if a.config_json:
+            return DiscoveryConfig.from_json(a.config_json)
+        over = {k: v for k, v in {"population_size": a.pop, "generations": a.gens, "seed": a.seed,
+                                  "n_workers": a.workers, "max_minutes": a.max_minutes}.items() if v is not None}
+        return mode_preset(a.sade_mode, **over)
+
+    if a.command == "discover" and a.run_id:
+        from stochastic_discovery.runner import run_queued
+        r = run_queued(db, a.run_id, strategy_cfg, prog)
+    elif a.command == "discover":
+        from stochastic_discovery.engine.discovery_engine import DiscoveryEngine
+        ds = load_dataset(db, strategy_cfg, progress=prog)
+        r = DiscoveryEngine(ds, cfg_from_args(), db, progress=prog).run()
+    elif a.command == "discover-null":
+        from stochastic_discovery.validation.null_experiments import run_null_experiment
+        ds = load_dataset(db, strategy_cfg, progress=prog)
+        for k in range(a.runs):
+            out = run_null_experiment(ds, a.null_kind, cfg_from_args(), db, seed=a.seed + k, progress=prog)
+            print(json.dumps({x: out[x] for x in ("kind", "run_id", "max_predictive", "n_scored", "n_interesting",
+                                                  "n_pass_statistical_validation")}))
+        return
+    elif a.command == "sade-estimate":
+        from stochastic_discovery.runner import estimate_cost
+        print(json.dumps(estimate_cost(load_dataset(db, strategy_cfg, progress=prog), cfg_from_args()), indent=2))
+        return
+    elif a.command == "sade-validate":
+        from stochastic_discovery.validation.pipeline import validate_candidate
+        rep = validate_candidate(db, a.candidate, load_dataset(db, strategy_cfg), a.actor or "cli", strategy_cfg)
+        for k, v in rep.stages.items():
+            print(f"{'PASS' if v.get('passed') else 'FAIL'}  {k:22s} {v.get('reason', '')}")
+        print("pre-holdout:", "PASSED – holdout unlocked" if rep.passed else "failed: " + ", ".join(rep.failed))
+        return
+    elif a.command == "sade-holdout":
+        from stochastic_discovery.validation.pipeline import run_holdout
+        print(json.dumps(run_holdout(db, a.candidate, load_dataset(db, strategy_cfg), a.actor, strategy_cfg),
+                         indent=2, default=str))
+        return
+    elif a.command == "sade-benchmark":
+        from stochastic_discovery.benchmark import run_benchmark
+        print(json.dumps(run_benchmark(seed=a.seed, population=a.pop or 80, generations=a.gens or 10), indent=2))
+        return
+    print(f"run {r.run_id}: {r.status} · generations {r.generations_done} · evaluated {r.n_evaluated} · "
+          f"new trials {r.n_new_trials} · duplicates {r.n_duplicates} · archive {r.archive_size} · "
+          f"elite cells {r.elite_cells} · {r.seconds:.0f}s")
+    for b in r.best[:10]:
+        print(f"  pred {b['predictive']:6.2f}  nov {b['novelty']:.2f}  {b['status']:17s} {b['formula'][:100]}")
 
 
 if __name__ == "__main__":

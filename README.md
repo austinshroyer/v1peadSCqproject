@@ -12,6 +12,7 @@ SEC EDGAR + Yahoo  →  DuckDB (raw → processed)  →  point-in-time earnings 
    →  chronological backtest / walk-forward / stress tests
    →  paper trading (same code path)  →  risk controls  →  dashboard
    →  AI research lab (hypotheses, validation, append-only experiment ledger)
+   →  stochastic discovery (genetic programming, novelty search, null-calibrated validation)
 ```
 
 > **Research software, not investment advice.** Backtests on free historical data are biased (see
@@ -32,16 +33,17 @@ SEC EDGAR + Yahoo  →  DuckDB (raw → processed)  →  point-in-time earnings 
 9. [Risk management](#risk-management)
 10. [AI Research Lab](#ai-research-lab)
 11. [CapEdge / Financial Modeling Prep](#capedge--financial-modeling-prep)
-12. [Automation and scheduling](#automation-and-scheduling)
-13. [The dashboard, page by page](#the-dashboard-page-by-page)
-14. [Strategy methodology](#strategy-methodology)
-15. [Point-in-time integrity](#point-in-time-integrity)
-16. [Data limitations](#data-limitations)
-17. [Testing](#testing)
-18. [Command reference](#command-reference)
-19. [Project layout](#project-layout)
-20. [Incomplete features and recommended next steps](#incomplete-features-and-recommended-next-steps)
-21. [Troubleshooting](#troubleshooting)
+12. [Stochastic Discovery (S-ADE)](#stochastic-discovery-s-ade)
+13. [Automation and scheduling](#automation-and-scheduling)
+14. [The dashboard, page by page](#the-dashboard-page-by-page)
+15. [Strategy methodology](#strategy-methodology)
+16. [Point-in-time integrity](#point-in-time-integrity)
+17. [Data limitations](#data-limitations)
+18. [Testing](#testing)
+19. [Command reference](#command-reference)
+20. [Project layout](#project-layout)
+21. [Incomplete features and recommended next steps](#incomplete-features-and-recommended-next-steps)
+22. [Troubleshooting](#troubleshooting)
 
 ---
 
@@ -81,8 +83,9 @@ To use real data, open **Settings & Data → Credentials**, enter an SEC User-Ag
 | **E. Paper trading** | Persistent DuckDB account, start/pause/resume/reset, simulated fills, catch-up after missed runs, exactly-once processing, ledger reconciliation, performance vs IWM. It uses **the same code as the backtester**, and a test asserts the two produce identical trades. |
 | **F. AI research** | Hypothesis registry seeded with the plan's 15 feature families, 13 implemented point-in-time features (2 honestly marked unavailable), an 8-stage validation pipeline with a one-shot 2-year holdout, an append-only hash-chained experiment ledger, a lifecycle that requires human approval, and optional Claude-assisted generation and critique |
 | **Vendor data** | Optional CapEdge/FMP source: consensus EPS and revenue surprise features, an EDGAR-vs-vendor date cross-check, forward-calendar snapshots for point-in-time exits, FMP sectors and ETF/ADR/fund flags, market-cap fallback, FMP prices with Yahoo fallback, and a delisted list. Budgeted for the free plan and resumable |
-| **UI** | 8-page Streamlit research terminal with a dark theme by default and Plotly charts |
-| **Ops** | `python run.py …` CLI, launchd/cron installer, lock file, step-level pipeline log, CI workflow, 77 automated tests |
+| **G. Stochastic discovery** | Genetic-programming search over 57 point-in-time variables × 53 typed operators: random expression trees, NSGA-II multi-objective selection (predictive, novelty, stability, simplicity, independence), novelty search + MAP-Elites archives, 9-stage validation with BH/FDR, block bootstrap, permutation tests, Deflated Sharpe over every trial, null-search calibration and a one-shot holdout; synthetic recovery benchmark; full lineage in DuckDB |
+| **UI** | 9-page Streamlit research terminal with a dark theme by default and Plotly charts |
+| **Ops** | `python run.py …` CLI, launchd/cron installer, lock file, step-level pipeline log, CI workflow, 117 automated tests |
 
 ---
 
@@ -362,6 +365,226 @@ With no FMP data, every switch is a no-op, and results are identical to a system
 
 ---
 
+## Stochastic Discovery (S-ADE)
+
+The **Stochastic Alpha Discovery Engine** searches for predictive relationships that nobody hypothesised. It builds
+random mathematical formulas from the variables in the database, evolves the promising and the *unusual* ones with
+genetic programming, and puts the survivors through a skeptical validation sequence. It is a research laboratory: it
+never deploys a signal or places an order, and promotion beyond validation needs a named human approver.
+
+Open it under **Research → Stochastic Discovery** (also linked from the AI Research Lab).
+
+### How it works, in one picture
+
+```
+variables (57, all point-in-time)  +  operators (53, typed)
+      → random expression trees (ramped half-and-half)
+      → evaluate on the DISCOVERY period (the last 2 years are locked away)
+      → objectives: predictive · novelty · stability · simplicity · independence
+      → NSGA-II Pareto selection + reserved novelty slots + elites
+      → subtree crossover + 10 typed mutation operators + immigrants
+      → novelty archive + MAP-Elites niches (never deleted)
+      → repeat; then validation centre → one-shot holdout → human decision
+```
+
+**Representation.** A candidate is a typed expression tree plus a *horizon gene* (5, 10, 20, 40 or 60 sessions), for
+example `(mul rel_volume sue)@20`, which reads SUE × relative volume predicting 20-session returns. Trees are plain
+data: they are never executed as Python code (no `eval`). They serialise to a canonical S-expression and to JSON, so
+every stored candidate can be rebuilt and re-scored exactly.
+
+**Observation unit.** One row per earnings event. Every variable is the value known at the event's decision close
+(day 0+1), the same moment the PEAD strategy decides. The label is the forward IWM-excess return from the next open,
+taken from the AI Research Lab's `forward_labels`.
+
+**Variables.** 57 are registered (56 are available in the demo database), across earnings, announcement reaction, price action, volume, volatility, liquidity,
+company and market regime. Only variables that exist in your database with at least 20 % coverage are used. Analyst
+surprise appears only when FMP data is present. The **Registries** tab lists each variable's source, calculation,
+lookback, coverage and date range.
+
+**Operators.** 53 of them:
+- arithmetic: safe division, bounded power, modulo
+- nonlinear: signed log and square root, bounded exp, sigmoid, tanh, sign, square, reciprocal
+- time-series over the company's own event history: lag, diff, %change, rolling mean, std, min, max, rank, z-score,
+  skew, kurtosis, correlation and covariance, MA-ratio, volatility
+- cross-sectional over a trailing 90-day window: rank, z-score, Gaussian rank, sector rank, size-tercile rank
+- conditional: >, <, AND, OR, NOT, if-then-else, filters, top-quantile thresholds
+- financial: own-history surprise, consistency, risk-adjusted, net of spread, market-relative, sector-relative
+
+Adding an operator is one `register(...)` call in `stochastic_discovery/expressions/operators.py`.
+
+### Discovery and fitness
+
+Fitness is **five separate objectives**, never a single blended score:
+
+| Objective | Definition |
+|---|---|
+| predictive | Walk-forward out-of-sample rank-IC t-statistic at the candidate's horizon. The signal's direction is fitted only on earlier months, with label-overlap purging and an embargo. |
+| novelty | Mean distance to the 10 nearest behavioural fingerprints among the population, the archive of all past runs, and existing PEAD signals |
+| stability | ½ × share of positive out-of-sample folds + ½ × share of positive years |
+| simplicity | −(nodes + ½·depth + 2·conditionals + ½·distinct variables) |
+| independence | 1 − max \|rank correlation\| with SUE, EAR and the PEAD composite |
+
+Survivors are chosen by **NSGA-II** over the objectives you enable. A configurable share of the population
+(**novelty weighting**) is reserved for the most novel candidates. Elites are always kept, and fresh random
+**immigrants** keep diversity up.
+
+Duplicates are never re-evaluated:
+- **Structurally:** commutative ordering is canonicalised, the tree is simplified, and monotone transforms at the root
+  are stripped.
+- **Behaviourally:** an orientation-free hash of the signal's ranks is compared. A formula and its negative count as
+  the same discovery.
+
+The engine also reports a **parsimony pick**: the simplest candidate within 0.5 t of the best.
+
+A candidate is marked **interesting** when all of these hold: OOS t ≥ 2, positive top-quintile return net of
+estimated costs, stability ≥ 0.6, and positive incremental (composite-residual) OOS IC. Interesting means
+"worth validating", not "works".
+
+### Novelty search
+
+Each candidate gets a 27-dimensional **behavioural fingerprint** describing what it *does*, not what its formula
+looks like:
+- correlations with SUE, EAR, the composite, size, volatility and momentum
+- IC at each horizon
+- IC in small, mid and large caps, in high- and low-volatility regimes, and in bull and bear regimes
+- sector dispersion
+- the shape of its quintile returns
+- its distribution
+
+Two archives keep unusual ideas alive even when they are unprofitable:
+- **Novelty archive:** anything whose novelty exceeds an adaptive threshold.
+- **MAP-Elites:** the best candidate in each of 243 behavioural niches. The axes are SUE dependence, volatility tilt,
+  size profile, horizon profile and regime dependence.
+
+Displaced elites keep their rows. The **Novelty archive** tab shows a behaviour map (a 2-D projection of the
+fingerprints) and the niche grid. Each candidate is marked validated ✓, interesting ▲, novel ●, failed ✕, or
+retired/redundant ■.
+
+### Statistical validation (Validation centre)
+
+Stages 1–8 use only the discovery period.
+
+1. **Integrity:** coverage ≥ 50 %, not degenerate, finite.
+2. **Preliminary:** in-sample \|IC t\| ≥ 2.
+3. **Purged walk-forward:** 5 folds; at least 3 of 4 test folds positive and OOS t ≥ 2.
+4. **Stability:** ≥ 60 % of years positive; no size tercile or regime with IC below −0.02; ≥ 50 % of sectors
+   positive.
+5. **Cost stress:** top-quintile return net of 2× costs > 0, **and** the existing `BacktestEngine` must be profitable
+   at 2× costs when the candidate is added to the PEAD composite.
+6. **Correlation and incrementality:** max \|ρ\| with SUE, EAR and the composite < 0.7, and a Fama–MacBeth t ≥ 2 next
+   to the composite.
+7. **Deflated Sharpe ≥ 0.95** on the augmented backtest, deflated by **every** scored candidate plus every AI-Lab
+   hypothesis trial.
+8. **Multiple testing:** four checks, all required:
+   - Benjamini–Hochberg (q = 10 %) across every scored candidate
+   - a block-bootstrap 95 % CI of the OOS IC that excludes 0
+   - a within-month permutation test with p < 0.05
+   - **null calibration:** the candidate must beat the best formula from each of at least 3 null searches
+9. **Holdout:** unlocked only when 1–8 pass. It runs **once**, must be authorised by a named person, and checks the
+   final two years with the direction fixed in advance.
+
+Every attempt is stored in `validation_results` and the hash-chained experiment ledger. Failures show the exact
+reason for each stage.
+
+**Null experiments** run the same engine on data with the signal destroyed:
+- label permutation within month
+- label shuffle within quarter
+- circular shift of labels
+- randomised inputs
+- a synthetic dataset with no relationship
+
+There is also a positive control: a synthetic dataset with a planted relationship. The Validation centre compares
+the best formula each null search found with the best from real searches. **If real searches do not beat null
+searches, nothing has been discovered.** Each null construction's limitations are listed beside it.
+
+### Launching discovery runs
+
+From the UI (**Configure & launch**):
+1. Pick a mode:
+   - **Exploratory:** broad and novelty-heavy.
+   - **Evolutionary:** balanced, seeded from the archive.
+   - **Validation:** no generation; it sends you to the Validation centre.
+2. Adjust any setting, or keep the defaults.
+3. Click **Estimate cost**, then **Launch**.
+
+The run continues in a background process. **Live evolution** shows fitness, novelty and complexity distributions,
+diversity, mutation and crossover statistics, and the best candidates, with **Pause / Resume / Terminate**.
+
+From the CLI:
+
+```bash
+python run.py discover --demo --sade-mode exploratory --pop 150 --gens 6 --seed 1
+```
+```bash
+python run.py discover --sade-mode evolutionary --pop 120 --gens 15 --workers 3
+```
+```bash
+python run.py discover-null --demo --null-kind label_permutation --runs 3 --pop 60 --gens 4
+```
+```bash
+python run.py sade-estimate --demo --pop 200 --gens 20
+```
+```bash
+python run.py sade-validate --demo --candidate <candidate_id> --actor "Jane Doe"
+```
+```bash
+python run.py sade-holdout --demo --candidate <candidate_id> --actor "Jane Doe"
+```
+```bash
+python run.py sade-benchmark --seed 3 --pop 80 --gens 10
+```
+
+On the demo database (17,503 events), one candidate takes about 15 ms. A 100 × 8 evolutionary run took 16 s.
+The discovery dataset is built once per data version (about 15 s) and cached under `data/cache/sade/`. Worker processes
+(`--workers`) return identical results; they only pay off when per-candidate cost is high, for example on large real
+datasets.
+
+### Interpreting results
+
+- **OOS t (predictive)** is selection-biased: thousands of formulas were screened on the same months. Treat it as a
+  ranking device, not as significance. The *Scored (trials)* counter is the search size that every correction uses.
+- **Novel ≠ good.** Archived candidates are kept *because* they behave differently.
+- **Compare with the nulls.** If the best real OOS t is within the range of the null searches' best, the search has
+  found luck.
+- **Prefer the parsimony pick.** A 20-node formula that beats a 3-node one by 0.2 t is probably fitting noise.
+- **Explanation report:** each candidate in the Validation centre has a factual report covering:
+  - formula and variables
+  - the relationship and the periods where it holds
+  - relation to existing signals, and novelty
+  - statistical limitations
+
+  It assumes **no** economic rationale. With `ANTHROPIC_API_KEY` set, Claude can add an interpretation, which is
+  labelled SPECULATIVE. The LLM cannot change validation results or statuses.
+
+### What happened when we ran it
+
+These figures come from the build session.
+- **Synthetic benchmark** (`sade-benchmark`, seed 3, 80 × 10):
+  - With a planted SUE × RelVolume relationship, the top-10 candidates included a formula with rank correlation
+    **0.92** to the hidden signal. The best candidate's OOS t was 6.84, against 6.78 for the true formula: a little
+    extra fitting, which is why the simplicity objective and parsimony pick exist.
+  - On the matching no-signal dataset the best OOS t was 2.60, and **0 of the top 5 passed** the statistical stages.
+- **Demo database:** the best real-search OOS t was 3.04, while three label-permutation null searches reached 2.98,
+  2.80 and 3.20. **The engine correctly finds nothing beyond search luck in the demo data**, whose only real effect
+  is the injected PEAD drift that SUE and EAR already capture. The top candidate failed validation on cost stress,
+  the Deflated Sharpe and multiple testing.
+
+### Limitations
+
+- The observation unit is the earnings event. Time-series operators move in events (about quarters), and daily
+  windows enter only through windowed variables such as `ret_20d` and `vol_60d`.
+- Inner walk-forward OOS months are reused across the whole search. Only the validation stages and the holdout
+  correct for this.
+- Fama–MacBeth and IC t-statistics use an overlap adjustment rather than full Newey–West.
+- BH assumes independence or positive dependence; the stricter BY threshold is also reported.
+- Null calibration with R null searches can show at most p ≈ 1/(R+1).
+- A two-year holdout is short: a failed holdout is informative, but a passed one is weak evidence.
+- Real-data results inherit Yahoo's survivorship bias.
+- Statuses `paper_trading` and `approved_for_live_consideration` are registry records. Wiring an approved formula into
+  the paper account is a deliberate manual step.
+
+---
+
 ## Automation and scheduling
 
 ```bash
@@ -403,6 +626,7 @@ because the database lives on your Mac.
 | **Risk Management** | Kill-switch and explanation, limit-utilisation table, drawdown vs triggers, volatility and exposure, sector exposure, risk-event history |
 | **Strategy Research** | Parameters, backtests, results, comparisons, variants, cost stress, sensitivity, walk-forward, acceptance |
 | **AI Research Lab** | Status counts, registry, review and test (edit, validate, holdout, lifecycle, LLM critique), new hypotheses (manual or LLM), experiment ledger, correlation, retired |
+| **Stochastic Discovery** | Dashboard, configure & launch (cost estimate), live evolution monitor (pause/resume/terminate), candidate explorer (formula, expression tree, objectives, IC by year/horizon/size/regime, lineage, comparison, human lifecycle actions), novelty archive map + MAP-Elites grid, validation centre (stages, holdout, correlation matrix, explanation report, null experiments), discovery history (lineage graph, survival), variable and operator registries |
 | **Settings & Data** | Credentials, data-source settings, collection and refresh controls (real and demo), schedule, integrity checks, table counts, pipeline and system logs, known limitations |
 
 Use the sidebar **Data source** toggle to switch between DEMO and REAL. They use separate database files, so demo data
@@ -551,7 +775,7 @@ Full list: [docs/LIMITATIONS.md](docs/LIMITATIONS.md), also shown in the app. Th
 python run.py test
 ```
 
-77 tests, no network, about 90 seconds. They cover:
+117 tests, no network, about 3 minutes. They cover:
 
 - SUE arithmetic, history requirements, the zero-dispersion floor, and exclusion of the current quarter.
 - XBRL quarterisation (derived Q4, and no use of YTD values filed later).
@@ -571,6 +795,24 @@ python run.py test
 - FMP: parsers against documented payloads, a mocked HTTP client (error messages, call budget, key never leaked),
   resumable budgeted enrichment, calendar-snapshot point-in-time rules (including a future-snapshot injection),
   the vendor-date override, the market-cap fallback, and the source registry.
+- Stochastic discovery (`tests/test_sade.py`, 39 tests):
+  - Genetic programming: typed generation, reproducibility, every mutation operator, crossover limits, parser
+    round-trips that reject code, simplification, and structural plus behavioural duplicate detection.
+  - Selection and novelty: NSGA-II sorting and crowding, novelty slots, kNN novelty, archive and MAP-Elites
+    displacement.
+  - Metrics: IC against scipy, walk-forward purging and embargo, and direction-free fingerprints.
+  - Point-in-time integrity:
+    - time-series and cross-sectional operators are point-in-time
+    - variables are unchanged when future prices are altered
+    - no label columns are visible to the grammar
+    - the holdout is never touched (enforced with an exception trap), and holdout labels cannot change discovery
+  - Statistics: BH and BY, DSR penalising trials, and null constructions preserving marginals.
+  - Benchmark: the synthetic benchmark recovers the planted relationship, and a null search produces no validated
+    discovery.
+  - Database: persistence, exact reconstruction, cross-run duplicate reuse, and an intact ledger hash chain.
+  - Workflow: validation, and the one-shot, human-authorised holdout.
+  - Lifecycle: the human-approval gate.
+  - UI: the page renders with live runs.
 
 The fixture is a deterministic 70-company synthetic database built through the real ingestion code.
 
@@ -589,6 +831,12 @@ The fixture is a deterministic 70-company synthetic database built through the r
 | `python run.py walkforward [--demo]` | walk-forward validation |
 | `python run.py paper [--demo] [--create \| --reset] [--start-date]` | create, reset or run the paper account |
 | `python run.py check [--demo]` | data-integrity checks |
+| `python run.py discover [--demo] [--sade-mode exploratory\|evolutionary] [--pop] [--gens] [--seed] [--workers] [--max-minutes]` | stochastic discovery run |
+| `python run.py discover-null [--demo] --null-kind K [--runs N]` | null experiments (label_permutation, block_shuffle, circular_shift, random_inputs, synthetic_null, synthetic_planted) |
+| `python run.py sade-estimate [--demo] [--pop] [--gens]` | cost estimate before a run |
+| `python run.py sade-validate [--demo] --candidate ID --actor NAME` | validation stages 1–8 |
+| `python run.py sade-holdout [--demo] --candidate ID --actor NAME` | one-shot holdout (after stages 1–8 pass) |
+| `python run.py sade-benchmark [--seed] [--pop] [--gens]` | synthetic recovery / false-discovery benchmark |
 | `python run.py test` | test suite |
 
 ---
@@ -606,6 +854,12 @@ core/                      database+migrations, calendar/timing, earnings (XBRL 
 backtesting/               engine, costs, execution notes, metrics, validation (walk-forward, DSR, stress, acceptance)
 paper_trading/             engine (persistent account), orders, reconciliation, simulator / broker interface
 ai_research/               hypotheses + lifecycle, feature library, validation pipeline, ledger, LLM generator, text
+stochastic_discovery/      S-ADE: expressions/ (operators, trees, grammar, parser, evaluator, simplifier),
+                           engine/ (evolution loop, variation, selection, parallel), evaluation/ (metrics,
+                           candidate evaluator), novelty/ (fingerprint kNN, archive + MAP-Elites), fitness/
+                           (NSGA-II), validation/ (stats, pipeline, null experiments), integration/ (PIT dataset,
+                           variable registry, backtest + LLM adapters, synthetic benchmark), registry/ (store,
+                           lifecycle), runner.py, benchmark.py
 pipeline/                  shared ingestion, initial collection, daily job
 demo/synthetic.py          deterministic synthetic market + SEC-shaped payloads
 app/                       Streamlit app: main.py, pages/, components/
@@ -643,6 +897,14 @@ What the MVP deliberately leaves for later:
    construction because text is fetched at 8-K time).
 9. **Alerts:** email or push notifications on risk-status changes and pipeline failures.
 10. **Sector data:** GICS-like classification from a vendor instead of SIC.
+11. **Stochastic discovery:**
+    - Daily-frequency evaluation, so rolling operators can run on daily series and not only on event sequences.
+    - Combinatorial purged CV for the inner selection folds.
+    - Newey–West errors on IC series.
+    - A Gumbel/extreme-value fit to the null-search maxima, for finer p-values than 1/(R+1).
+    - Lexicase or ε-dominance selection.
+    - Wiring human-approved formulas into the paper account as an `extra` composite component.
+    - A distributed work queue behind `BatchEvaluator` (it already ships JSON work items).
 
 ---
 
@@ -658,4 +920,7 @@ What the MVP deliberately leaves for later:
 | LightGBM import error on macOS | `brew install libomp` (optional; the MVP does not use LightGBM) |
 | `FMP refused … (HTTP 401/402/403)` | invalid key, or the endpoint or symbol is outside your plan; the company is skipped and retried after `fmp_refresh_days` |
 | `FMP daily call budget … reached` | expected on the free plan; the next run continues where it stopped |
+| Stochastic discovery run shows "Process not alive" | the background process died (for example the machine slept or was rebooted). Click **Mark as failed** on Live evolution and launch a new run; finished generations are kept |
+| Every candidate fails "multiple_testing" with "only 0 null searches" | run at least 3 null experiments (Validation centre or `python run.py discover-null --runs 3`) |
+| Discovery dataset rebuilds every time | it is cached per data version; any data refresh invalidates it (expected) |
 | Wrong data showing | check the sidebar **Data source** toggle (DEMO vs REAL) |

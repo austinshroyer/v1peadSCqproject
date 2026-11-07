@@ -31,6 +31,8 @@ nav = st.navigation({
     "Research": [
         st.Page(str(PAGES / "strategy_research.py"), title="Strategy Research", icon=":material/science:"),
         st.Page(str(PAGES / "ai_research_page.py"), title="AI Research Lab", icon=":material/psychology:", url_path="ai_research"),
+        st.Page(str(PAGES / "stochastic_discovery_page.py"), title="Stochastic Discovery", icon=":material/biotech:",
+                url_path="stochastic_discovery"),
     ],
     "System": [
         st.Page(str(PAGES / "settings.py"), title="Settings & Data", icon=":material/settings:"),
