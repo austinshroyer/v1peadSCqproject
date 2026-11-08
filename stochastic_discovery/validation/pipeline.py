@@ -259,6 +259,8 @@ def validate_candidate(db: Path, candidate_id: str, ds: Dataset, actor: str = "u
         store.set_status(db, candidate_id, "under_validation", actor, "validation started")
     fam = store.q(db, """SELECT predictive FROM candidate_signals WHERE valid AND duplicate_of IS NULL
                          AND NOT is_null AND candidate_id <> ?""", [candidate_id])["predictive"].to_numpy(dtype=float)
+    from stochastic_discovery.registry.deletion import deleted_excess_sharpes, deleted_family_t
+    fam = np.concatenate([fam, np.array(deleted_family_t(db), dtype=float)])  # deleted runs stay in the BH family
     trials = store.trial_counts(db)
     nulls = store.q(db, "SELECT summary_json FROM null_experiments WHERE kind <> 'synthetic_planted'")
     nm = [json.loads(s).get("max_predictive") for s in nulls["summary_json"]]
@@ -273,6 +275,7 @@ def validate_candidate(db: Path, candidate_id: str, ds: Dataset, actor: str = "u
                 prior_sh.append(float(v))
         except Exception:
             pass
+    prior_sh += deleted_excess_sharpes(db)
     stages = validate(ds, expr, family_t=fam, n_trials=max(trials["total"], 1), null_maxima=nm,
                       min_null_runs=min_null_runs, db=db, strategy_cfg=strategy_cfg, prior_aug_sharpes=prior_sh,
                       progress=progress)

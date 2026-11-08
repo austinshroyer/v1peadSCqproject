@@ -1190,7 +1190,7 @@ Pages
 21. TEST SUITE (tests/)
 ================================================================================
 
-Run: python run.py test (pytest, ~3 min, 119 tests, no network; 40 of them cover S-ADE, see 27.11).
+Run: python run.py test (pytest, ~3 min, 120 tests, no network; 41 of them cover S-ADE, see 27.11).
 
 Fixture: conftest.demo_db is a session-scoped 70-company synthetic database
 (2014–2021) built through the real ingestion path. demo_db_copy is a writable
@@ -1580,6 +1580,9 @@ Purpose
     store.py               All DuckDB reads and writes (one transaction per
                            generation), trial_counts().
     lifecycle.py           Statuses, allowed transitions, the human-only gate.
+    deletion.py            preview(), delete_run(): delete one run, leaving a
+                           deleted_discovery_runs tombstone for trial
+                           accounting.
   runner.py                estimate_cost, launch_background (detached
                            subprocess), run_queued, stale_runs.
   benchmark.py             run_benchmark (planted and null synthetic).
@@ -1835,7 +1838,7 @@ Purpose
   compare_real_vs_null(): real search maxima vs null maxima (shown in the
   Validation centre).
 
-27.8 Schema (migration 3)
+27.8 Schema (migrations 3 and 4)
   discovery_runs        run_id, mode, status, control (run|pause|terminate),
                         is_null, null_kind, dataset hash and version,
                         config_json, seed, timestamps and heartbeat, counters,
@@ -1869,7 +1872,27 @@ Purpose
                         ai_research.experiment_ledger.trial_count excludes
                         sade_* kinds; S-ADE counts its own trials per scored
                         candidate.
-  Never deleted. Status is a pointer whose history lives in discovery_events.
+  deleted_discovery_runs  (migration 4) one tombstone per deleted run:
+                        actor, reason, n_generated, n_scored, family_t_json
+                        (OOS t of its scored candidates), excess_sharpes_json
+                        (from its cost_stress validations), rows removed.
+  Candidates are removed only by an explicit run deletion
+  (registry/deletion.py):
+    * refused for active runs, for runs with a holdout row or a candidate in
+      paper_trading / approved_for_live_consideration, and without a named
+      actor
+    * one transaction deletes the run's rows from candidate_signals,
+      expression_trees, candidate_fingerprints, candidate_evaluations,
+      validation_results, novelty_archive, candidate_mutations,
+      candidate_crossovers, candidate_generations and discovery_runs
+    * kept: null_experiments (null maxima), discovery_events (plus a
+      run_deleted event), the experiment ledger, persisted backtest runs
+    * trial_counts() adds tombstone n_scored (non-null runs);
+      validate_candidate() adds tombstone family_t to the BH family and
+      tombstone excess Sharpes to the DSR prior Sharpes, so deletion never
+      loosens a correction
+  UI: Discovery history → "Delete a run".
+  Status is a pointer whose history lives in discovery_events.
 
 27.9 Operations
   * UI launch → runner.launch_background: inserts a queued run, then
@@ -1930,6 +1953,8 @@ Purpose
   * workflow: validation and the one-shot human holdout
   * bulk validation: top-N order, validated / near-duplicate skips, errors
     do not stop the batch
+  * run deletion: holdout / active / named-person guards, no orphans,
+    trial total and BH family size unchanged
   * UI: page render with runs
 
 27.12 Known limitations and next steps

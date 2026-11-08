@@ -383,7 +383,7 @@ variables (57, all point-in-time)  +  operators (53, typed)
       → objectives: predictive · novelty · stability · simplicity · independence
       → NSGA-II Pareto selection + reserved novelty slots + elites
       → subtree crossover + 10 typed mutation operators + immigrants
-      → novelty archive + MAP-Elites niches (never deleted)
+      → novelty archive + MAP-Elites niches (kept unless their run is deleted)
       → repeat; then validation centre → one-shot holdout → human decision
 ```
 
@@ -495,6 +495,16 @@ runs stages 1–8 on the best N candidates one by one, then shows each result an
 - An error on one candidate is recorded and the batch carries on.
 - It never runs the holdout. Expect about 30 seconds per candidate on the demo data.
 - Every scored candidate already counts as a trial, so validating more of them doesn't loosen the corrections.
+
+**Deleting a run:** Discovery history → "Delete a run" permanently removes one run's candidates and everything
+recorded about them (trees, evaluations, lineage, archive entries, validation results). It needs your name and a
+confirmation tick.
+- Deletion never makes validation easier. The run leaves a tombstone, so its scored candidates still count as
+  trials, their t-statistics stay in the Benjamini–Hochberg family, and earlier validations' Sharpes stay in the
+  Deflated Sharpe. Null-search results are kept too.
+- Refused for active runs, and for runs where a candidate has used the one-shot holdout or reached paper trading
+  (retire those instead). Otherwise the same formula could be rediscovered and tested on the holdout again.
+- The experiment ledger is append-only and is not changed; the deletion is logged in `discovery_events`.
 
 **Null experiments** run the same engine on data with the signal destroyed:
 - label permutation within month
@@ -788,7 +798,7 @@ Full list: [docs/LIMITATIONS.md](docs/LIMITATIONS.md), also shown in the app. Th
 python run.py test
 ```
 
-119 tests, no network, about 3 minutes. They cover:
+120 tests, no network, about 3 minutes. They cover:
 
 - SUE arithmetic, history requirements, the zero-dispersion floor, and exclusion of the current quarter.
 - XBRL quarterisation (derived Q4, and no use of YTD values filed later).
@@ -808,7 +818,7 @@ python run.py test
 - FMP: parsers against documented payloads, a mocked HTTP client (error messages, call budget, key never leaked),
   resumable budgeted enrichment, calendar-snapshot point-in-time rules (including a future-snapshot injection),
   the vendor-date override, the market-cap fallback, and the source registry.
-- Stochastic discovery (`tests/test_sade.py`, 40 tests):
+- Stochastic discovery (`tests/test_sade.py`, 41 tests):
   - Genetic programming: typed generation, reproducibility, every mutation operator, crossover limits, parser
     round-trips that reject code, simplification, and structural plus behavioural duplicate detection.
   - Selection and novelty: NSGA-II sorting and crowding, novelty slots, kNN novelty, archive and MAP-Elites
@@ -826,6 +836,7 @@ python run.py test
   - Workflow: validation, and the one-shot, human-authorised holdout.
   - Bulk validation: top-N order, skipping validated candidates and near-duplicates, and a batch that
     continues past an error.
+  - Run deletion: guards (holdout used, active run, named person) and unchanged trial accounting afterwards.
   - Lifecycle: the human-approval gate.
   - UI: the page renders with live runs.
 

@@ -165,10 +165,15 @@ def trial_counts(db: Path) -> dict:
     r = q(db, """SELECT COUNT(*) FILTER (WHERE c.valid AND c.duplicate_of IS NULL) AS scored,
                         COUNT(*) AS generated
                  FROM candidate_signals c WHERE NOT c.is_null""")
+    d = q(db, """SELECT COALESCE(SUM(n_scored), 0) AS scored, COALESCE(SUM(n_generated), 0) AS generated
+                 FROM deleted_discovery_runs WHERE NOT is_null""")
     from ai_research.experiment_ledger import trial_count
     hyp = trial_count(db)
-    return {"sade_scored": int(r["scored"][0] or 0), "sade_generated": int(r["generated"][0] or 0),
-            "hypothesis_trials": hyp, "total": int(r["scored"][0] or 0) + hyp}
+    live, gone = int(r["scored"][0] or 0), int(d["scored"][0] or 0)
+    # candidates from deleted runs still count: deleting a run must not loosen the corrections
+    return {"sade_scored": live + gone, "sade_scored_live": live, "sade_scored_deleted": gone,
+            "sade_generated": int(r["generated"][0] or 0) + int(d["generated"][0] or 0),
+            "hypothesis_trials": hyp, "total": live + gone + hyp}
 
 
 def candidate(db: Path, candidate_id: str) -> dict | None:

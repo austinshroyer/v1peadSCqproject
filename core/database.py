@@ -269,7 +269,8 @@ CREATE TABLE IF NOT EXISTS discovery_runs (
     n_evaluated INTEGER, n_new_trials INTEGER, n_duplicates INTEGER, eval_seconds DOUBLE, message VARCHAR,
     pid INTEGER, estimate_json VARCHAR, summary_json VARCHAR);
 
--- every candidate ever generated (never deleted); status is the current lifecycle pointer,
+-- every candidate generated (removed only by an explicit run deletion, which leaves a
+-- deleted_discovery_runs tombstone); status is the current lifecycle pointer,
 -- its full history lives in discovery_events
 CREATE TABLE IF NOT EXISTS candidate_signals (
     candidate_id VARCHAR PRIMARY KEY, run_id VARCHAR, generation INTEGER, origin VARCHAR, expr_hash VARCHAR,
@@ -325,6 +326,18 @@ CREATE TABLE IF NOT EXISTS null_experiments (
 CREATE TABLE IF NOT EXISTS discovery_events (
     event_id VARCHAR PRIMARY KEY, run_id VARCHAR, candidate_id VARCHAR, created_at TIMESTAMP, kind VARCHAR,
     actor VARCHAR, payload_json VARCHAR);
+""",
+    ),
+    (
+        4,
+        "S-ADE deleted-run tombstones (trial accounting survives deletion)",
+        r"""
+-- one row per deleted discovery run: the search it represented still counts toward
+-- multiple-testing corrections, so deleting a run can never make validation easier
+CREATE TABLE IF NOT EXISTS deleted_discovery_runs (
+    run_id VARCHAR PRIMARY KEY, deleted_at TIMESTAMP, actor VARCHAR, reason VARCHAR, is_null BOOLEAN,
+    null_kind VARCHAR, mode VARCHAR, dataset_hash VARCHAR, started_at TIMESTAMP, n_generated INTEGER,
+    n_scored INTEGER, family_t_json VARCHAR, excess_sharpes_json VARCHAR, deleted_rows_json VARCHAR);
 """,
     ),
 ]

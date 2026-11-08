@@ -505,6 +505,53 @@ def test_bulk_validation_selects_top_n_and_runs_one_by_one(sade_db, sade_dataset
     assert prog == sorted(prog) and prog[-1] == 1.0
 
 
+def test_run_deletion_keeps_trial_accounting_and_respects_guards(sade_db, tmp_path):
+    import shutil
+
+    from core.database import connect
+    from stochastic_discovery.registry import store
+    from stochastic_discovery.registry.deletion import (DeletionError, delete_run, deleted_excess_sharpes,
+                                                        deleted_family_t, preview)
+    db = tmp_path / "del.duckdb"
+    shutil.copy(sade_db, db)
+    runs = store.q(db, "SELECT run_id FROM discovery_runs WHERE NOT is_null ORDER BY started_at")["run_id"].tolist()
+    pvs = {r: preview(db, r) for r in runs}
+    # the run whose candidate used the one-shot holdout cannot be deleted
+    blocked = [r for r, p in pvs.items() if p["holdout_candidates"]]
+    assert blocked and any("holdout" in b for b in pvs[blocked[0]]["blockers"])
+    with pytest.raises(DeletionError):
+        delete_run(db, blocked[0], "Jane")
+    target = next(r for r, p in pvs.items() if not p["blockers"] and p["n_generated"])
+    pv = pvs[target]
+    with pytest.raises(DeletionError):
+        delete_run(db, target, "llm")  # needs a named person
+    before = store.trial_counts(db)
+    fam_before = store.q(db, "SELECT predictive FROM candidate_signals WHERE valid AND duplicate_of IS NULL "
+                             "AND NOT is_null")["predictive"].dropna()
+    removed = delete_run(db, target, "Jane", "test")
+    assert removed["candidate_signals"] == pv["n_generated"]
+    assert store.q(db, "SELECT COUNT(*) n FROM candidate_signals WHERE run_id = ?", [target])["n"][0] == 0
+    assert store.q(db, "SELECT COUNT(*) n FROM discovery_runs WHERE run_id = ?", [target])["n"][0] == 0
+    orphans = store.q(db, """SELECT COUNT(*) n FROM candidate_evaluations e
+                             WHERE NOT EXISTS (SELECT 1 FROM candidate_signals c WHERE c.candidate_id = e.candidate_id)""")
+    assert orphans["n"][0] == 0
+    # nothing gets easier: same trial total, same BH family size
+    after = store.trial_counts(db)
+    assert after["total"] == before["total"] and after["sade_scored_deleted"] == pv["n_scored"]
+    live = store.q(db, "SELECT predictive FROM candidate_signals WHERE valid AND duplicate_of IS NULL "
+                       "AND NOT is_null")["predictive"].dropna()
+    assert len(live) + len(deleted_family_t(db)) == len(fam_before)
+    assert isinstance(deleted_excess_sharpes(db), list)
+    ev = store.q(db, "SELECT actor FROM discovery_events WHERE kind = 'run_deleted' AND run_id = ?", [target])
+    assert ev["actor"].tolist() == ["Jane"]
+    # an active run cannot be deleted
+    other = next((r for r in runs if r not in (target,)), None)
+    if other:
+        with connect(db) as con:
+            con.execute("UPDATE discovery_runs SET status = 'running' WHERE run_id = ?", [other])
+        assert any("terminate" in b for b in preview(db, other)["blockers"])
+
+
 def test_stochastic_discovery_page_renders_with_runs(sade_db):
     from pathlib import Path
 

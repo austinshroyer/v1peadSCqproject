@@ -503,8 +503,9 @@ with tabs[4]:
 # =================================================================== F. validation centre
 with tabs[5]:
     tr = store.trial_counts(db)
-    st.caption(f"Search size for multiple-testing corrections: **{tr['sade_scored']:,}** scored S-ADE candidates + "
-               f"**{tr['hypothesis_trials']:,}** AI-Research-Lab hypothesis trials = **{tr['total']:,}** trials.")
+    st.caption(f"Search size for multiple-testing corrections: **{tr['sade_scored']:,}** scored S-ADE candidates"
+               + (f" (incl. {tr['sade_scored_deleted']:,} from deleted runs)" if tr["sade_scored_deleted"] else "")
+               + f" + **{tr['hypothesis_trials']:,}** AI-Research-Lab hypothesis trials = **{tr['total']:,}** trials.")
     pool = cands[cands["status"].isin(["interesting", "novelty_archived", "evaluated", "under_validation",
                                        "validation_failed", "validation_passed"]) & cands["valid"]
                  & cands["duplicate_of"].isna()].sort_values("predictive", ascending=False) if not cands.empty else cands
@@ -696,6 +697,47 @@ with tabs[5]:
 
 # =================================================================== G. discovery history
 with tabs[6]:
+    if not runs.empty:
+        with st.expander("Delete a run"):
+            st.caption("Permanently removes a run's candidates and everything recorded about them: trees, "
+                       "evaluations, lineage, archive entries and validation results. The run's scored candidates "
+                       "**still count as trials**, and their t-statistics stay in the multiple-testing family, so "
+                       "deleting a run never makes validation easier. Null-search results are kept for the same "
+                       "reason. Runs that are active, or whose candidates used the holdout or reached paper "
+                       "trading, cannot be deleted.")
+            n_by_run = qq("SELECT run_id, COUNT(*) AS n FROM candidate_signals GROUP BY run_id").set_index("run_id")["n"]
+            rlist = runs.assign(n_candidates=runs["run_id"].map(n_by_run).fillna(0).astype(int))
+            st.dataframe(rlist[["run_id", "mode", "is_null", "null_kind", "status", "started_at", "generations_done",
+                                "n_candidates"]], hide_index=True, width="stretch")
+            del_run = st.selectbox("Run to delete", rlist["run_id"].tolist(), key="del_run",
+                                   format_func=lambda r: f"{r} · " + ("null · " if bool(
+                                       rlist.set_index("run_id").loc[r, "is_null"]) else "")
+                                   + f"{rlist.set_index('run_id').loc[r, 'status']} · "
+                                   + f"{rlist.set_index('run_id').loc[r, 'n_candidates']} candidates")
+            from stochastic_discovery.registry.deletion import DeletionError, delete_run
+            from stochastic_discovery.registry.deletion import preview as deletion_preview
+            pv = deletion_preview(db, del_run)
+            if pv.get("exists"):
+                st.markdown(f"Deletes **{pv['n_generated']:,}** candidates ({pv['n_scored']:,} scored, "
+                            f"{pv['n_validated']:,} validated).")
+            for bl in pv["blockers"]:
+                st.error(bl)
+            dc = st.columns([2, 2])
+            del_who = dc[0].text_input("Your name", key="del_who")
+            del_why = dc[1].text_input("Reason (optional)", key="del_why")
+            del_ok = st.checkbox(f"I understand this permanently deletes run {del_run} and cannot be undone",
+                                 key=f"del_ok_{del_run}")
+            if st.button("Delete run", type="primary", disabled=bool(pv["blockers"]) or not del_ok or not del_who.strip(),
+                         key="del_btn"):
+                try:
+                    removed = delete_run(db, del_run, del_who, del_why)
+                    st.session_state["del_msg"] = (f"Deleted run {del_run}: {removed.get('candidate_signals', 0):,} "
+                                                   f"candidates removed; their trial count is kept.")
+                    st.rerun()
+                except DeletionError as e:
+                    st.error(str(e))
+            if st.session_state.get("del_msg"):
+                st.success(st.session_state.pop("del_msg"))
     if cands.empty:
         ui.empty_state("No history yet.")
     else:
