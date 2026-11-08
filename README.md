@@ -469,12 +469,13 @@ Stages 1–8 use only the discovery period.
 3. **Purged walk-forward:** 5 folds; at least 3 of 4 test folds positive and OOS t ≥ 2.
 4. **Stability:** ≥ 60 % of years positive; no size tercile or regime with IC below −0.02; ≥ 50 % of sectors
    positive.
-5. **Cost stress:** top-quintile return net of 2× costs > 0, **and** the existing `BacktestEngine` must be profitable
-   at 2× costs when the candidate is added to the PEAD composite.
+5. **Cost stress:** top-quintile return net of 2× costs > 0, **and**, at 2× costs in the existing `BacktestEngine`,
+   the PEAD composite with the candidate added must beat the plain composite on total return. The test is what the
+   candidate adds, so a base strategy that is unprofitable over the period does not fail every candidate.
 6. **Correlation and incrementality:** max \|ρ\| with SUE, EAR and the composite < 0.7, and a Fama–MacBeth t ≥ 2 next
    to the composite.
-7. **Deflated Sharpe ≥ 0.95** on the augmented backtest, deflated by **every** scored candidate plus every AI-Lab
-   hypothesis trial.
+7. **Deflated Sharpe ≥ 0.95** on the candidate's excess daily returns (augmented minus base backtest at 1× costs),
+   deflated by **every** scored candidate plus every AI-Lab hypothesis trial.
 8. **Multiple testing:** four checks, all required:
    - Benjamini–Hochberg (q = 10 %) across every scored candidate
    - a block-bootstrap 95 % CI of the OOS IC that excludes 0

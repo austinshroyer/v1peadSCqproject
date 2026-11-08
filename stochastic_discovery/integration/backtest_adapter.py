@@ -4,7 +4,9 @@ A discovered signal is tested the same way the AI Research Lab tests a
 hypothesis: it is added as an extra, trailing-window z-scored component of the
 PEAD composite (``core.signals.standardize(extra=…)``) and the standard
 ``BacktestEngine`` runs entries, exits, sizing, risk controls and the cost
-model. The baseline is the unmodified composite over the same period.
+model. The baseline is the unmodified composite over the same period and at
+the same cost multiplier, so validation can judge the candidate by what it
+ADDS (augmented − base) rather than by whether the whole strategy is profitable.
 """
 from __future__ import annotations
 
@@ -36,17 +38,27 @@ def augmented_backtests(db: Path, ds: Dataset, expr: Expression, direction: floa
     base["cand_feature"] = base["event_id"].map(s)
     aug = standardize(base, cfg, extra={"cand_feature": weight})
     plain = standardize(base, cfg)
+    keys = ("sharpe", "cagr", "total_return", "max_drawdown", "n_trades")
     out = {"start": str(pd.Timestamp(start).date()), "end": str(pd.Timestamp(end).date()), "weight": weight}
-    rb = BacktestEngine(db, cfg, plain, cal).run(start, end, persist=False, name="sade_base")
-    out["base"] = {k: rb.metrics.get(k) for k in ("sharpe", "cagr", "total_return", "max_drawdown", "n_trades")}
     for m in cost_multipliers:
         c = cfg.replace(cost_multiplier=m)
+        rb = BacktestEngine(db, c, plain, cal).run(start, end, persist=False, name="sade_base")
         persist = persist_name is not None and m == 1.0
         r = BacktestEngine(db, c, aug, cal).run(start, end, persist=persist, kind="sade_candidate",
                                                 name=persist_name or "sade_aug")
-        out[f"aug_{m:g}x"] = {k: r.metrics.get(k) for k in ("sharpe", "cagr", "total_return", "max_drawdown",
-                                                            "n_trades")}
+        out[f"base_{m:g}x"] = {k: rb.metrics.get(k) for k in keys}
+        out[f"aug_{m:g}x"] = {k: r.metrics.get(k) for k in keys}
+        ta, tb = out[f"aug_{m:g}x"]["total_return"], out[f"base_{m:g}x"]["total_return"]
+        out[f"improvement_{m:g}x"] = (float(ta - tb) if ta is not None and tb is not None
+                                      and np.isfinite(ta) and np.isfinite(tb) else float("nan"))
         if m == 1.0:
-            out["aug_returns"] = r.equity["equity"].pct_change().dropna()
+            ra = r.equity["equity"].pct_change()
+            rp = rb.equity["equity"].pct_change()
+            ex = (ra - rp.reindex(ra.index)).dropna()
+            out["aug_returns"] = ra.dropna()
+            out["excess_returns"] = ex  # daily augmented − base: the candidate's contribution
+            sd = float(ex.std(ddof=1)) if len(ex) > 1 else float("nan")
+            out["excess_sharpe"] = float(ex.mean() / sd * np.sqrt(252)) if sd and np.isfinite(sd) and sd > 0 else float("nan")
             out["run_id"] = r.run_id if persist else None
+    out["base"] = out.get("base_1x") or next(v for k, v in out.items() if k.startswith("base_"))
     return out

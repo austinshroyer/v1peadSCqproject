@@ -1735,18 +1735,25 @@ Purpose
                          augmented_backtests():
                            - composite + candidate with weight 0.5, through
                              core.signals.standardize(extra=...)
-                           - BacktestEngine on the dev period
-                           - 1× persisted as kind sade_candidate, 2× not
-                             persisted
-                         The 2× run must be profitable.
+                           - BacktestEngine on the dev period, augmented
+                             AND plain composite at each cost multiplier
+                           - 1× augmented persisted as kind sade_candidate;
+                             the rest not persisted
+                         improvement_2x = augmented − base total return at
+                         2× costs; it must be > 0. (Judging the candidate's
+                         contribution, not whether the base strategy is
+                         profitable over the period.)
     6 incrementality     max |ρ| < .7, and monthly Fama–MacBeth of label ranks
                          on (composite rank, candidate rank); overlap-adjusted
                          t >= 2.
     7 deflated_sharpe    backtesting.validation.deflated_sharpe on the
-                         augmented daily returns:
+                         candidate's excess daily returns (augmented − base
+                         at 1× costs; excess_sharpe is stored):
                            - n_trials = store.trial_counts().total (all
                              scored S-ADE candidates + hypothesis trials)
-                           - prior Sharpes from earlier validations
+                           - prior Sharpes = excess_sharpe of earlier
+                             validations (older records, which stored only
+                             absolute Sharpes, are ignored)
                          Without a db: ic_deflated_sharpe on the OOS IC
                          stream, with the cross-trial variance from the
                          family t-stats.

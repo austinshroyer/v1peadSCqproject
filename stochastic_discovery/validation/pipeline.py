@@ -55,6 +55,13 @@ class ValidationReport:
     attempt: int = 1
 
 
+_SERIES_KEYS = ("aug_returns", "excess_returns")
+
+
+def _pct(x) -> str:
+    return f"{x:+.2%}" if x is not None and np.isfinite(x) else "n/a"
+
+
 def _stage(passed: bool, reason: str, **details) -> dict:
     return {"passed": bool(passed), "reason": reason, **details}
 
@@ -138,11 +145,15 @@ def validate(ds: Dataset, expr: Expression, *, family_t: np.ndarray | None = Non
         hold = pd.Timestamp(int(ds.holdout_start), unit="D")
         end = cal.offset(hold, -((cfg.holding_days if cfg else 60) + 5))
         bt = augmented_backtests(db, ds, expr, d, start, end, cfg, persist_name=f"S-ADE {expr.key()[:60]} (dev)")
-        details["backtest"] = {k: vv for k, vv in bt.items() if k != "aug_returns"}
-        ok = ok and (bt["aug_2x"]["total_return"] or -1) > 0
+        details["backtest"] = {k: vv for k, vv in bt.items() if k not in _SERIES_KEYS}
+        # judged on what the candidate ADDS at doubled costs, not on whether the
+        # base strategy happens to be profitable over this period
+        imp = bt.get("improvement_2x", float("nan"))
+        ok = ok and np.isfinite(imp) and imp > 0
     stages["cost_stress"] = _stage(ok, f"net top-quintile return at 2× costs {cs['2x']:+.4f}"
-                                   + (f"; augmented backtest at 2× costs {bt['aug_2x']['total_return']:+.2%}"
-                                      if bt else ""), **details)
+                                   + (f"; at 2× costs the candidate adds {_pct(bt.get('improvement_2x'))} total return "
+                                      f"(augmented {_pct(bt['aug_2x']['total_return'])} vs base "
+                                      f"{_pct(bt['base_2x']['total_return'])})" if bt else ""), **details)
     prog(0.6)
 
     # ---- 6. correlation & incrementality (Fama–MacBeth on within-month ranks)
@@ -170,14 +181,15 @@ def validate(ds: Dataset, expr: Expression, *, family_t: np.ndarray | None = Non
     n_tr = int(n_trials if n_trials is not None else (len(family_t) if family_t is not None else 1))
     if bt is not None:
         from backtesting.validation import deflated_sharpe
-        dsr = deflated_sharpe(bt["aug_returns"], n_tr, prior_aug_sharpes or None)
-        basis = "augmented PEAD backtest (daily returns)"
+        dsr = deflated_sharpe(bt["excess_returns"], n_tr, prior_aug_sharpes or None)
+        basis = "candidate's excess daily returns (augmented − base PEAD backtest)"
     else:
         dsr = ic_deflated_sharpe(signed, n_tr, family_t)
         basis = "monthly OOS IC stream (no backtest available)"
     val = dsr.get("dsr", float("nan"))
+    note = dsr.get("note") if not np.isfinite(val) else None
     stages["deflated_sharpe"] = _stage(np.isfinite(val) and val >= 0.95, f"DSR {val:.3f} with {n_tr:,} trials "
-                                       f"({basis})", **dsr, basis=basis)
+                                       f"({basis})" + (f" – {note}" if note else ""), **dsr, basis=basis)
     prog(0.8)
 
     # ---- 8. multiple testing & null calibration
@@ -225,7 +237,7 @@ def holdout_test(ds: Dataset, expr: Expression, direction: float, db: Path | Non
         end = cal.sessions[cal.n_historical - 1]
         bt = augmented_backtests(db, ds, expr, direction, pd.Timestamp(int(ds.holdout_start), unit="D"), end,
                                  strategy_cfg, cost_multipliers=(1.0,), persist_name=f"S-ADE {expr.key()[:60]} (holdout)")
-        details["backtest"] = {k: vv for k, vv in bt.items() if k != "aug_returns"}
+        details["backtest"] = {k: vv for k, vv in bt.items() if k not in _SERIES_KEYS}
         ok = ok and (bt["aug_1x"]["sharpe"] or -9) >= (bt["base"]["sharpe"] or -9)
     return _stage(ok, f"holdout IC {mean_ic:+.4f} (t {t:.2f})" + (" and augmented Sharpe ≥ base" if db else ""),
                   **details)
@@ -254,7 +266,9 @@ def validate_candidate(db: Path, candidate_id: str, ds: Dataset, actor: str = "u
     prior_sh = []
     for s in prev["details_json"]:
         try:
-            v = json.loads(s).get("backtest", {}).get("aug_1x", {}).get("sharpe")
+            # Sharpe of earlier candidates' EXCESS returns (records from before this
+            # basis existed carry only absolute Sharpes and are not comparable)
+            v = json.loads(s).get("backtest", {}).get("excess_sharpe")
             if v is not None:
                 prior_sh.append(float(v))
         except Exception:

@@ -444,6 +444,12 @@ def test_validation_workflow_and_one_shot_holdout(sade_db, sade_dataset):
     rep = validate_candidate(sade_db, c, sade_dataset, "Jane", min_null_runs=3)
     assert set(rep.stages) >= {"integrity", "purged_walk_forward", "deflated_sharpe", "multiple_testing"}
     assert "null_calibration" in rep.stages["multiple_testing"]["checks"]
+    # backtest checks judge the candidate's contribution over the base composite, at matched costs
+    bt = rep.stages["cost_stress"]["backtest"]
+    assert {"base_1x", "base_2x", "aug_1x", "aug_2x", "improvement_2x", "excess_sharpe"} <= set(bt)
+    assert bt["improvement_2x"] == pytest.approx(bt["aug_2x"]["total_return"] - bt["base_2x"]["total_return"])
+    assert bt["base"] == bt["base_1x"]
+    assert "excess" in rep.stages["deflated_sharpe"]["basis"]
     if not rep.passed:
         assert store.candidate(sade_db, c)["status"] == "validation_failed"
         with pytest.raises(PermissionError):
