@@ -511,6 +511,67 @@ with tabs[5]:
     if pool.empty:
         ui.empty_state("No candidates available for validation yet.")
     else:
+        with st.expander("Bulk validation: top N by OOS t"):
+            st.caption("Runs the same stages 1–8 on each candidate, one by one, best OOS t first. Every scored "
+                       "candidate already counts as a trial, so validating more does not loosen the corrections. "
+                       "Each candidate takes four backtests and a permutation test (about 30 s each on the demo "
+                       "data). The holdout is never run here.")
+            b = st.columns(2)
+            bskip = b[0].checkbox("Skip already validated", value=True, key="bulk_skip")
+            bdedup = b[1].checkbox("Skip near-duplicates", value=True, key="bulk_dedup",
+                                   help="Leave out a candidate whose signal is rank-correlated above the threshold "
+                                        "with one already in the batch (e.g. one signal at several horizons).")
+            b = st.columns([1, 2])
+            bn = int(b[0].number_input("N", min_value=1, max_value=100, value=10, key="bulk_n"))
+            bcorr = b[1].slider("Near-duplicate when |ρ| above", 0.5, 0.99, 0.9, 0.01, key="bulk_corr",
+                                disabled=not bdedup)
+            bc = st.columns([2, 1, 1])
+            bwho = bc[0].text_input("Your name", key="bulk_who")
+            do_preview = bc[1].button("Preview batch")
+            do_run = bc[2].button("Validate batch", type="primary")
+            if do_preview or do_run:
+                from stochastic_discovery.validation.batch import select_batch, validate_batch
+                with st.spinner("Selecting candidates…"):
+                    sel = select_batch(db, dataset(), bn, bskip, bcorr if bdedup else None)
+                if sel.chosen.empty:
+                    st.info("No candidates left to validate with these settings.")
+                else:
+                    st.markdown(f"**{len(sel.chosen)} candidate(s) selected**"
+                                + (f" · {len(sel.skipped)} skipped on the way" if sel.skipped else ""))
+                    st.dataframe(sel.chosen[["candidate_id", "formula", "horizon", "predictive", "status",
+                                             "n_attempts"]].rename(columns={"predictive": "OOS t",
+                                                                            "n_attempts": "attempts"}),
+                                 hide_index=True, width="stretch")
+                    if sel.skipped:
+                        with st.expander(f"Skipped ({len(sel.skipped)})"):
+                            st.dataframe(pd.DataFrame(sel.skipped), hide_index=True, width="stretch")
+                if do_run and not sel.chosen.empty:
+                    bar = st.progress(0.0, text="Starting…")
+                    live = st.empty()
+                    done = []
+
+                    def _row(r):
+                        done.append(r)
+                        live.dataframe(pd.DataFrame(done)[["formula", "horizon", "oos_t", "passed",
+                                                           "failed_stages", "error", "seconds"]],
+                                       hide_index=True, width="stretch")
+
+                    res = validate_batch(db, sel.chosen["candidate_id"].tolist(), dataset(), bwho or "user",
+                                         state.strategy_cfg(),
+                                         progress=lambda f, m: bar.progress(min(f, 1.0), text=m), on_result=_row)
+                    st.session_state["bulk_last"] = res
+            res = st.session_state.get("bulk_last")
+            if res is not None and not res.empty:
+                n_ok, n_err = int(res["passed"].sum()), int(res["error"].notna().sum())
+                msg = (f"Last batch: {n_ok} of {len(res)} passed stages 1–8"
+                       + (f", {n_err} errored" if n_err else "") + ".")
+                (st.success if n_ok else st.warning)(msg + (" Choose one passer below for the holdout."
+                                                            if n_ok else ""))
+                fails = res.loc[~res["passed"] & res["error"].isna(), "failed_stages"].str.split(", ").explode()
+                if not fails.empty:
+                    st.caption("Failures by stage: " + " · ".join(f"{k} {v}" for k, v in
+                                                                  fails.value_counts().items()))
+                st.dataframe(res, hide_index=True, width="stretch")
         ids = pool["candidate_id"].head(300).tolist()
         cid = st.selectbox("Candidate", ids, key="val_cid",
                            format_func=lambda i: f"{pool.set_index('candidate_id').loc[i, 'status']} · "

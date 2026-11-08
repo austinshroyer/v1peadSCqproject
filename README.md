@@ -487,6 +487,15 @@ Stages 1–8 use only the discovery period.
 Every attempt is stored in `validation_results` and the hash-chained experiment ledger. Failures show the exact
 reason for each stage.
 
+**Bulk validation:** the Validation centre's "Bulk validation: top N by OOS t" panel (or `sade-validate --top N`)
+runs stages 1–8 on the best N candidates one by one, then shows each result and a count of failures by stage.
+- Candidates that already have a validation attempt are skipped by default.
+- Near-duplicates are skipped by default: a candidate whose signal has |Spearman ρ| > 0.9 with one already in the
+  batch is left out, so the N slots cover N different signals.
+- An error on one candidate is recorded and the batch carries on.
+- It never runs the holdout. Expect about 30 seconds per candidate on the demo data.
+- Every scored candidate already counts as a trial, so validating more of them doesn't loosen the corrections.
+
 **Null experiments** run the same engine on data with the signal destroyed:
 - label permutation within month
 - label shuffle within quarter
@@ -527,6 +536,9 @@ python run.py sade-estimate --demo --pop 200 --gens 20
 ```
 ```bash
 python run.py sade-validate --demo --candidate <candidate_id> --actor "Jane Doe"
+```
+```bash
+python run.py sade-validate --demo --top 10 --actor "Jane Doe"
 ```
 ```bash
 python run.py sade-holdout --demo --candidate <candidate_id> --actor "Jane Doe"
@@ -776,7 +788,7 @@ Full list: [docs/LIMITATIONS.md](docs/LIMITATIONS.md), also shown in the app. Th
 python run.py test
 ```
 
-117 tests, no network, about 3 minutes. They cover:
+119 tests, no network, about 3 minutes. They cover:
 
 - SUE arithmetic, history requirements, the zero-dispersion floor, and exclusion of the current quarter.
 - XBRL quarterisation (derived Q4, and no use of YTD values filed later).
@@ -796,7 +808,7 @@ python run.py test
 - FMP: parsers against documented payloads, a mocked HTTP client (error messages, call budget, key never leaked),
   resumable budgeted enrichment, calendar-snapshot point-in-time rules (including a future-snapshot injection),
   the vendor-date override, the market-cap fallback, and the source registry.
-- Stochastic discovery (`tests/test_sade.py`, 39 tests):
+- Stochastic discovery (`tests/test_sade.py`, 40 tests):
   - Genetic programming: typed generation, reproducibility, every mutation operator, crossover limits, parser
     round-trips that reject code, simplification, and structural plus behavioural duplicate detection.
   - Selection and novelty: NSGA-II sorting and crowding, novelty slots, kNN novelty, archive and MAP-Elites
@@ -812,6 +824,8 @@ python run.py test
     discovery.
   - Database: persistence, exact reconstruction, cross-run duplicate reuse, and an intact ledger hash chain.
   - Workflow: validation, and the one-shot, human-authorised holdout.
+  - Bulk validation: top-N order, skipping validated candidates and near-duplicates, and a batch that
+    continues past an error.
   - Lifecycle: the human-approval gate.
   - UI: the page renders with live runs.
 
@@ -836,6 +850,7 @@ The fixture is a deterministic 70-company synthetic database built through the r
 | `python run.py discover-null [--demo] --null-kind K [--runs N]` | null experiments (label_permutation, block_shuffle, circular_shift, random_inputs, synthetic_null, synthetic_planted) |
 | `python run.py sade-estimate [--demo] [--pop] [--gens]` | cost estimate before a run |
 | `python run.py sade-validate [--demo] --candidate ID --actor NAME` | validation stages 1–8 |
+| `python run.py sade-validate [--demo] --top N [--include-validated] [--max-corr 0.9] --actor NAME` | stages 1–8 on the top N by OOS t, one by one (holdout not run) |
 | `python run.py sade-holdout [--demo] --candidate ID --actor NAME` | one-shot holdout (after stages 1–8 pass) |
 | `python run.py sade-benchmark [--seed] [--pop] [--gens]` | synthetic recovery / false-discovery benchmark |
 | `python run.py test` | test suite |

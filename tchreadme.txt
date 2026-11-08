@@ -1190,7 +1190,7 @@ Pages
 21. TEST SUITE (tests/)
 ================================================================================
 
-Run: python run.py test (pytest, ~3 min, 117 tests, no network; 39 of them cover S-ADE, see 27.11).
+Run: python run.py test (pytest, ~3 min, 119 tests, no network; 40 of them cover S-ADE, see 27.11).
 
 Fixture: conftest.demo_db is a session-scoped 70-company synthetic database
 (2014–2021) built through the real ingestion path. demo_db_copy is a writable
@@ -1574,6 +1574,8 @@ Purpose
                            integrated).
     null_experiments.py    NULL_KINDS, null_dataset(), run_null_experiment(),
                            summarize().
+    batch.py               candidate_pool(), select_batch(), validate_batch():
+                           bulk stages 1–8 on the top N by OOS t.
   registry/
     store.py               All DuckDB reads and writes (one transaction per
                            generation), trial_counts().
@@ -1784,6 +1786,25 @@ Purpose
     direction, plus augmented vs base backtests from holdout_start to the last
     session. Pass = IC > 0 and augmented Sharpe >= base. Records the result
     and moves the status to validation_passed or validation_failed.
+  Bulk validation (validation/batch.py)
+    candidate_pool(): the Validation centre's pool (valid, not duplicate_of,
+    not is_null, status interesting / novelty_archived / evaluated /
+    under_validation / validation_failed / validation_passed), predictive
+    descending, with n_attempts per candidate.
+    select_batch(db, ds, n, skip_validated=True, max_corr=0.9) walks the pool
+    in order and skips:
+      * candidates with any validation attempt (if skip_validated)
+      * near-duplicates: |Spearman ρ| over discovery_eval_rows() above
+        max_corr with a candidate already chosen (None disables)
+      * candidates that cannot be evaluated
+    Each skip is returned with its reason.
+    validate_batch() calls validate_candidate() for each id in turn. An
+    exception becomes that row's error and the batch continues. Progress is
+    reported over the whole batch. It never calls run_holdout. Trial counts
+    are unchanged, because every scored candidate is already a trial.
+    UI: Validation centre → "Bulk validation: top N by OOS t" (Preview /
+    Validate batch). CLI: sade-validate --top N [--include-validated]
+    [--max-corr X]; --max-corr 1 keeps near-duplicates.
   Lifecycle
     paper_trading and approved_for_live_consideration need a named human and
     the right predecessor. They are registry states only: nothing wires them
@@ -1907,6 +1928,8 @@ Purpose
   * lifecycle gate
   * DB: persistence, reconstruction, cross-run dedup, ledger chain intact
   * workflow: validation and the one-shot human holdout
+  * bulk validation: top-N order, validated / near-duplicate skips, errors
+    do not stop the batch
   * UI: page render with runs
 
 27.12 Known limitations and next steps

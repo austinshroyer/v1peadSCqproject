@@ -469,6 +469,42 @@ def test_validation_workflow_and_one_shot_holdout(sade_db, sade_dataset):
         run_holdout(sade_db, c, sade_dataset, "Jane")  # one-shot
 
 
+def test_bulk_validation_selects_top_n_and_runs_one_by_one(sade_db, sade_dataset):
+    from stochastic_discovery.registry import store
+    from stochastic_discovery.validation.batch import (_abs_spearman, _rank_signal, candidate_pool, select_batch,
+                                                       validate_batch)
+    pool = candidate_pool(sade_db)
+    assert len(pool) >= 3 and pool["predictive"].is_monotonic_decreasing
+    # no skips: exactly the top N by OOS t
+    sel = select_batch(sade_db, sade_dataset, 3, skip_validated=False, max_corr=None, pool=pool)
+    assert sel.chosen["candidate_id"].tolist() == pool["candidate_id"].head(3).tolist() and not sel.skipped
+    # already-validated candidates are skipped by default
+    validated = set(store.q(sade_db, "SELECT DISTINCT candidate_id FROM validation_results")["candidate_id"])
+    assert validated
+    sel = select_batch(sade_db, sade_dataset, 5, skip_validated=True, max_corr=None)
+    assert not validated & set(sel.chosen["candidate_id"])
+    assert {s["reason"] for s in sel.skipped} <= {"already validated"}
+    # near-duplicate filter: no two chosen signals above the threshold
+    sel = select_batch(sade_db, sade_dataset, 6, skip_validated=False, max_corr=0.8)
+    rows = sade_dataset.discovery_eval_rows()
+    sig = [_rank_signal(sade_dataset, r.sexpr, r.horizon, rows) for r in sel.chosen.itertuples()]
+    assert all(_abs_spearman(sig[i], sig[j]) <= 0.8 for i in range(len(sig)) for j in range(i))
+    assert all(s["reason"].startswith(("|ρ|", "cannot")) for s in sel.skipped)
+    # runner: validates each in turn, records results, and an error on one does not stop the batch
+    todo = select_batch(sade_db, sade_dataset, 1).chosen
+    ids = ["no_such_candidate"] + todo["candidate_id"].tolist()
+    seen, prog = [], []
+    res = validate_batch(sade_db, ids, sade_dataset, "Jane", on_result=seen.append,
+                         progress=lambda f, m: prog.append(f))
+    assert len(res) == len(ids) == len(seen)
+    assert res.loc[0, "error"] and not res.loc[0, "passed"]
+    if len(ids) > 1:
+        assert pd.isna(res.loc[1, "error"]) and isinstance(res.loc[1, "passed"], (bool, np.bool_))
+        n = store.q(sade_db, "SELECT COUNT(*) n FROM validation_results WHERE candidate_id = ?", [ids[1]])["n"][0]
+        assert n >= 8
+    assert prog == sorted(prog) and prog[-1] == 1.0
+
+
 def test_stochastic_discovery_page_renders_with_runs(sade_db):
     from pathlib import Path
 

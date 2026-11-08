@@ -70,6 +70,12 @@ def main() -> None:
     p.add_argument("--null-kind", default="label_permutation")
     p.add_argument("--runs", type=int, default=1)
     p.add_argument("--candidate")
+    p.add_argument("--top", type=int, help="sade-validate: validate the top N candidates by OOS t, one by one")
+    p.add_argument("--include-validated", action="store_true",
+                   help="sade-validate --top: also re-validate candidates that already have an attempt")
+    p.add_argument("--max-corr", type=float, default=0.9,
+                   help="sade-validate --top: skip a candidate whose |Spearman rho| with one already chosen "
+                        "exceeds this (use 1 to keep near-duplicates)")
     p.add_argument("--actor", default="")
     p.add_argument("--config-json")
     a = p.parse_args()
@@ -172,6 +178,23 @@ def _sade(a, db, strategy_cfg) -> None:
     elif a.command == "sade-estimate":
         from stochastic_discovery.runner import estimate_cost
         print(json.dumps(estimate_cost(load_dataset(db, strategy_cfg, progress=prog), cfg_from_args()), indent=2))
+        return
+    elif a.command == "sade-validate" and a.top:
+        from stochastic_discovery.validation.batch import select_batch, validate_batch
+        ds = load_dataset(db, strategy_cfg)
+        sel = select_batch(db, ds, a.top, skip_validated=not a.include_validated,
+                           max_corr=a.max_corr if a.max_corr < 1 else None)
+        for sk in sel.skipped:
+            print(f"skip  {sk['candidate_id']}  ({sk['reason']})  {str(sk['formula'])[:70]}")
+        if sel.chosen.empty:
+            print("no candidates to validate")
+            return
+        res = validate_batch(db, sel.chosen["candidate_id"].tolist(), ds, a.actor or "cli", strategy_cfg,
+                             progress=lambda f, m: print(f"[{f:5.0%}] {m}", flush=True),
+                             on_result=lambda r: print(f"{'PASS' if r['passed'] else 'FAIL'}  t {r['oos_t']:5.2f}  "
+                                                       f"{str(r['formula'])[:70]}  "
+                                                       f"{r['error'] or r['failed_stages']}", flush=True))
+        print(f"{int(res['passed'].sum())} of {len(res)} passed stages 1–8 (holdout not run)")
         return
     elif a.command == "sade-validate":
         from stochastic_discovery.validation.pipeline import validate_candidate

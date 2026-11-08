@@ -352,8 +352,9 @@ def connect(db_path: Path | str, read_only: bool = False, retries: int = 30) -> 
         try:
             con = duckdb.connect(str(db_path), read_only=read_only and db_path.exists())
             break
-        except duckdb.IOException as e:  # lock held by another process
-            last_err = e
+        except (duckdb.IOException,  # lock held by another process
+                duckdb.ConnectionException) as e:  # this process has it open in the other mode (e.g. a polling
+            last_err = e                           # UI fragment reading while a page writes) – wait for it to close
             time.sleep(delay)
             delay = min(delay * 1.6, 2.0)
     if con is None:

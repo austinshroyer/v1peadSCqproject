@@ -212,3 +212,28 @@ def test_unimplementable_features_not_fabricated(demo_db_copy):
     assert not FEATURES["short_interest_change"].implementable
     with pytest.raises(ValueError):
         compute_feature(FeatureContext(demo_db_copy, pd.DataFrame()), "short_interest_change")
+
+
+def test_write_waits_for_same_process_read_only_connection(tmp_path):
+    """A read-write open while this process holds a read-only connection must wait, not fail
+    (the Stochastic Discovery live panel polls read-only while page loads write)."""
+    import threading
+    import time
+    p = tmp_path / "race.duckdb"
+    with connect(p) as c:
+        c.execute("CREATE TABLE t (x INTEGER)")
+    opened = threading.Event()
+
+    def hold():
+        with connect(p, read_only=True):
+            opened.set()
+            time.sleep(0.8)
+
+    th = threading.Thread(target=hold)
+    th.start()
+    opened.wait(5)
+    with connect(p) as c:
+        c.execute("INSERT INTO t VALUES (1)")
+    th.join()
+    with connect(p, read_only=True) as c:
+        assert c.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 1
