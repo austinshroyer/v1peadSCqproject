@@ -1,14 +1,14 @@
 """Deleting a discovery run (its candidates and everything recorded about them).
 
-Deletion must never make validation easier, so the run leaves a tombstone in
-``deleted_discovery_runs``:
-
-* ``n_scored`` still counts toward ``store.trial_counts()`` (Deflated Sharpe
-  trials, the search size shown in the UI);
-* ``family_t_json`` keeps the deleted candidates' OOS t-stats, which stay in
-  the Benjamini–Hochberg family;
-* ``excess_sharpes_json`` keeps earlier validations' excess Sharpes, which
-  stay in the Deflated Sharpe's cross-trial variance.
+A deleted run no longer counts toward multiple-testing corrections: its
+candidates leave ``store.trial_counts()`` (Deflated Sharpe trials), the
+Benjamini–Hochberg family and the Deflated Sharpe's prior Sharpes. This is a
+deliberate choice by the project owner – so that deleting large batches of
+near-identical formulas stops inflating the search size – and it means that
+deleting runs makes later validation easier. The run's audit record stays in
+``deleted_discovery_runs`` (actor, reason, n_scored, the deleted candidates'
+t-stats and excess Sharpes), and ``deleted_family_t`` /
+``deleted_excess_sharpes`` can restore them if that choice is reversed.
 
 ``null_experiments`` rows are kept, so deleting a null run cannot remove an
 inconvenient null maximum. The hash-chained experiment ledger is append-only
@@ -127,5 +127,5 @@ def delete_run(db: Path, run_id: str, actor: str, reason: str = "") -> dict:
             con.execute("ROLLBACK")
             raise
     store.log_event(db, run_id, None, "run_deleted", actor.strip(),
-                    {"reason": reason, "removed": removed, "n_scored_kept_as_trials": pv["n_scored"]})
+                    {"reason": reason, "removed": removed, "n_scored_dropped_from_trials": pv["n_scored"]})
     return removed

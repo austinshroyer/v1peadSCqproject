@@ -170,10 +170,11 @@ def trial_counts(db: Path) -> dict:
     from ai_research.experiment_ledger import trial_count
     hyp = trial_count(db)
     live, gone = int(r["scored"][0] or 0), int(d["scored"][0] or 0)
-    # candidates from deleted runs still count: deleting a run must not loosen the corrections
-    return {"sade_scored": live + gone, "sade_scored_live": live, "sade_scored_deleted": gone,
-            "sade_generated": int(r["generated"][0] or 0) + int(d["generated"][0] or 0),
-            "hypothesis_trials": hyp, "total": live + gone + hyp}
+    # deleted runs are NOT counted (a deliberate choice: deleting a run removes it from the
+    # search size); "sade_scored_deleted" is reported so the UI can say how many were dropped
+    return {"sade_scored": live, "sade_scored_live": live, "sade_scored_deleted": gone,
+            "sade_generated": int(r["generated"][0] or 0),
+            "hypothesis_trials": hyp, "total": live + hyp}
 
 
 def candidate(db: Path, candidate_id: str) -> dict | None:

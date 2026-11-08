@@ -499,9 +499,13 @@ runs stages 1–8 on the best N candidates one by one, then shows each result an
 **Deleting a run:** Discovery history → "Delete a run" permanently removes one run's candidates and everything
 recorded about them (trees, evaluations, lineage, archive entries, validation results). It needs your name and a
 confirmation tick.
-- Deletion never makes validation easier. The run leaves a tombstone, so its scored candidates still count as
-  trials, their t-statistics stay in the Benjamini–Hochberg family, and earlier validations' Sharpes stay in the
-  Deflated Sharpe. Null-search results are kept too.
+- **Deleted runs stop counting as trials.** Their candidates leave the trial count, the Benjamini–Hochberg family
+  and the Deflated Sharpe, so later validation gets easier. This is deliberate, so that deleting large batches of
+  near-identical formulas stops inflating the search size. Delete runs because they are redundant or obsolete, not
+  because their results disappointed: deleting failed searches until something passes is p-hacking.
+- An audit record of each deleted run (who, why, how many scored candidates, their t-statistics) is kept in
+  `deleted_discovery_runs`, and the Validation centre shows how many trials were dropped. Null-search results are
+  kept.
 - Refused for active runs, and for runs where a candidate has used the one-shot holdout or reached paper trading
   (retire those instead). Otherwise the same formula could be rediscovered and tested on the holdout again.
 - The experiment ledger is append-only and is not changed; the deletion is logged in `discovery_events`.
@@ -836,7 +840,8 @@ python run.py test
   - Workflow: validation, and the one-shot, human-authorised holdout.
   - Bulk validation: top-N order, skipping validated candidates and near-duplicates, and a batch that
     continues past an error.
-  - Run deletion: guards (holdout used, active run, named person) and unchanged trial accounting afterwards.
+  - Run deletion: guards (holdout used, active run, named person), no orphaned rows, and the deleted run's trials
+    dropping out of the count.
   - Lifecycle: the human-approval gate.
   - UI: the page renders with live runs.
 

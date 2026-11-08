@@ -504,7 +504,8 @@ with tabs[4]:
 with tabs[5]:
     tr = store.trial_counts(db)
     st.caption(f"Search size for multiple-testing corrections: **{tr['sade_scored']:,}** scored S-ADE candidates"
-               + (f" (incl. {tr['sade_scored_deleted']:,} from deleted runs)" if tr["sade_scored_deleted"] else "")
+               + (f" ({tr['sade_scored_deleted']:,} from deleted runs no longer counted)"
+                  if tr["sade_scored_deleted"] else "")
                + f" + **{tr['hypothesis_trials']:,}** AI-Research-Lab hypothesis trials = **{tr['total']:,}** trials.")
     pool = cands[cands["status"].isin(["interesting", "novelty_archived", "evaluated", "under_validation",
                                        "validation_failed", "validation_passed"]) & cands["valid"]
@@ -700,11 +701,11 @@ with tabs[6]:
     if not runs.empty:
         with st.expander("Delete a run"):
             st.caption("Permanently removes a run's candidates and everything recorded about them: trees, "
-                       "evaluations, lineage, archive entries and validation results. The run's scored candidates "
-                       "**still count as trials**, and their t-statistics stay in the multiple-testing family, so "
-                       "deleting a run never makes validation easier. Null-search results are kept for the same "
-                       "reason. Runs that are active, or whose candidates used the holdout or reached paper "
-                       "trading, cannot be deleted.")
+                       "evaluations, lineage, archive entries and validation results. The run's candidates **stop "
+                       "counting as trials** and leave the multiple-testing corrections, so later validation gets "
+                       "easier – delete runs because they are redundant or obsolete, not because their results "
+                       "were disappointing. Null-search results are kept. Runs that are active, or whose "
+                       "candidates used the holdout or reached paper trading, cannot be deleted.")
             n_by_run = qq("SELECT run_id, COUNT(*) AS n FROM candidate_signals GROUP BY run_id").set_index("run_id")["n"]
             rlist = runs.assign(n_candidates=runs["run_id"].map(n_by_run).fillna(0).astype(int))
             st.dataframe(rlist[["run_id", "mode", "is_null", "null_kind", "status", "started_at", "generations_done",
@@ -732,7 +733,7 @@ with tabs[6]:
                 try:
                     removed = delete_run(db, del_run, del_who, del_why)
                     st.session_state["del_msg"] = (f"Deleted run {del_run}: {removed.get('candidate_signals', 0):,} "
-                                                   f"candidates removed; their trial count is kept.")
+                                                   f"candidates removed and no longer counted as trials.")
                     st.rerun()
                 except DeletionError as e:
                     st.error(str(e))

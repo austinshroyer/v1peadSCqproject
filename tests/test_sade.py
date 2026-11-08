@@ -535,9 +535,9 @@ def test_run_deletion_keeps_trial_accounting_and_respects_guards(sade_db, tmp_pa
     orphans = store.q(db, """SELECT COUNT(*) n FROM candidate_evaluations e
                              WHERE NOT EXISTS (SELECT 1 FROM candidate_signals c WHERE c.candidate_id = e.candidate_id)""")
     assert orphans["n"][0] == 0
-    # nothing gets easier: same trial total, same BH family size
+    # deleted runs drop out of the search size (owner's choice), but the audit record keeps what was dropped
     after = store.trial_counts(db)
-    assert after["total"] == before["total"] and after["sade_scored_deleted"] == pv["n_scored"]
+    assert after["total"] == before["total"] - pv["n_scored"] and after["sade_scored_deleted"] == pv["n_scored"]
     live = store.q(db, "SELECT predictive FROM candidate_signals WHERE valid AND duplicate_of IS NULL "
                        "AND NOT is_null")["predictive"].dropna()
     assert len(live) + len(deleted_family_t(db)) == len(fam_before)

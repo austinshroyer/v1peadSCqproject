@@ -1581,8 +1581,8 @@ Purpose
                            generation), trial_counts().
     lifecycle.py           Statuses, allowed transitions, the human-only gate.
     deletion.py            preview(), delete_run(): delete one run, leaving a
-                           deleted_discovery_runs tombstone for trial
-                           accounting.
+                           deleted_discovery_runs audit record (its trials
+                           are no longer counted).
   runner.py                estimate_cost, launch_background (detached
                            subprocess), run_queued, stale_runs.
   benchmark.py             run_benchmark (planted and null synthetic).
@@ -1872,7 +1872,7 @@ Purpose
                         ai_research.experiment_ledger.trial_count excludes
                         sade_* kinds; S-ADE counts its own trials per scored
                         candidate.
-  deleted_discovery_runs  (migration 4) one tombstone per deleted run:
+  deleted_discovery_runs  (migration 4) audit record per deleted run:
                         actor, reason, n_generated, n_scored, family_t_json
                         (OOS t of its scored candidates), excess_sharpes_json
                         (from its cost_stress validations), rows removed.
@@ -1887,10 +1887,13 @@ Purpose
       candidate_crossovers, candidate_generations and discovery_runs
     * kept: null_experiments (null maxima), discovery_events (plus a
       run_deleted event), the experiment ledger, persisted backtest runs
-    * trial_counts() adds tombstone n_scored (non-null runs);
-      validate_candidate() adds tombstone family_t to the BH family and
-      tombstone excess Sharpes to the DSR prior Sharpes, so deletion never
-      loosens a correction
+    * deleted runs are NOT counted: trial_counts() excludes them (it reports
+      sade_scored_deleted separately for the UI), and validate_candidate()
+      leaves their t-stats out of the BH family and their excess Sharpes
+      out of the DSR prior Sharpes. Owner's decision, so that deleting
+      near-identical formulas stops inflating the search size; it makes
+      later validation easier. deleted_family_t() and
+      deleted_excess_sharpes() can restore them if reversed.
   UI: Discovery history → "Delete a run".
   Status is a pointer whose history lives in discovery_events.
 
@@ -1954,7 +1957,7 @@ Purpose
   * bulk validation: top-N order, validated / near-duplicate skips, errors
     do not stop the batch
   * run deletion: holdout / active / named-person guards, no orphans,
-    trial total and BH family size unchanged
+    deleted trials drop out of the count
   * UI: page render with runs
 
 27.12 Known limitations and next steps
