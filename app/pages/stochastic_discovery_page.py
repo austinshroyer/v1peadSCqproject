@@ -98,6 +98,41 @@ def fmt(v, d=3):
     return "–" if v is None or (isinstance(v, float) and not np.isfinite(v)) else f"{v:.{d}f}"
 
 
+SORTS = {"OOS t (high → low)": ("predictive", False), "OOS t (low → high)": ("predictive", True),
+         "Newest first": ("created_at", False), "Oldest first": ("created_at", True),
+         "Novelty (high → low)": ("novelty", False), "Simplest first": ("complexity", True)}
+
+
+def candidate_filters(key: str, frame: pd.DataFrame, search_variables: bool = False) -> tuple[pd.DataFrame, int]:
+    """Run / search / sort / list-size controls shared by the explorer and the validation centre.
+    Returns the filtered, sorted frame and how many rows to list (the rest stay reachable by filtering)."""
+    c = st.columns([2.2, 2, 1.5, 1])
+    counts = frame["run_id"].value_counts()
+    rr = real_runs[real_runs["run_id"].isin(counts.index)] if not real_runs.empty else real_runs
+    run_ids = ["__all__"] + rr["run_id"].tolist()
+    started = dict(zip(rr["run_id"], rr["started_at"])) if not rr.empty else {}
+
+    def run_label(r):
+        if r == "__all__":
+            return f"All runs ({len(frame):,})"
+        ts = pd.Timestamp(started.get(r)).strftime("%Y-%m-%d %H:%M") if pd.notna(started.get(r)) else ""
+        return f"{r} · {ts} · {int(counts.get(r, 0)):,}"
+    run = c[0].selectbox("Run", run_ids, format_func=run_label, key=f"{key}_run")
+    q = c[1].text_input("Search id / formula" + (" / variables" if search_variables else ""), key=f"{key}_q")
+    sort = c[2].selectbox("Sort by", list(SORTS), key=f"{key}_sort")
+    limit = int(c[3].number_input("List size", 50, 20000, 500, 50, key=f"{key}_lim"))
+    v = frame if run == "__all__" else frame[frame["run_id"] == run]
+    if q:
+        hit = (v["candidate_id"].str.contains(q, case=False, regex=False)
+               | v["formula"].fillna("").str.contains(q, case=False, regex=False))
+        if search_variables:
+            hit |= v["variables"].fillna("").str.contains(q, case=False, regex=False)
+        v = v[hit]
+    col, asc = SORTS[sort]
+    v = v.sort_values(col, ascending=asc, na_position="last", kind="stable")
+    return v, limit
+
+
 # ------------------------------------------------------------------ data
 runs = qq("SELECT * FROM discovery_runs ORDER BY started_at DESC")
 real_runs = runs[~runs["is_null"].fillna(False)] if not runs.empty else runs
@@ -365,27 +400,25 @@ with tabs[3]:
     if cands.empty:
         ui.empty_state("No candidates yet.")
     else:
-        c = st.columns([2, 2, 1, 1])
-        txt = c[0].text_input("Search formula / variables", "")
-        sts = c[1].multiselect("Status", list(STATUSES), [s for s in STATUSES if s not in ("retired", "generated")])
-        minp = c[2].number_input("Min OOS t", -10.0, 10.0, -10.0, 0.5)
-        only_valid = c[3].checkbox("Valid only", True)
-        v = cands.copy()
-        if txt:
-            v = v[v["formula"].str.contains(txt, case=False, regex=False) |
-                  v["variables"].fillna("").str.contains(txt, case=False, regex=False)]
+        v, limit = candidate_filters("exp", cands, search_variables=True)
+        c = st.columns([3, 1, 1])
+        sts = c[0].multiselect("Status", list(STATUSES), [s for s in STATUSES if s not in ("retired", "generated")])
+        minp = c[1].number_input("Min OOS t", -10.0, 10.0, -10.0, 0.5)
+        only_valid = c[2].checkbox("Valid only", True)
         if sts:
             v = v[v["status"].isin(sts)]
         if only_valid:
             v = v[v["valid"] & v["duplicate_of"].isna()]
-        v = v[v["predictive"].fillna(-10) >= minp].sort_values("predictive", ascending=False)
-        st.caption(f"{len(v):,} candidates")
+        v = v[v["predictive"].fillna(-10) >= minp]
+        st.caption(f"{len(v):,} candidates match" + (f" · listing the first {limit:,} (change the run, search, "
+                                                     f"sort or list size to reach the rest)" if len(v) > limit else ""))
         st.dataframe(v[["candidate_id", "formula", "horizon", "predictive", "novelty", "stability", "independence",
-                        "complexity", "oos_ic", "net_top_quintile", "pareto_rank", "status"]].head(500),
+                        "complexity", "oos_ic", "net_top_quintile", "pareto_rank", "status"]].head(limit),
                      hide_index=True, width="stretch", height=320)
         if not v.empty:
-            ids = v["candidate_id"].head(500).tolist()
-            cid = st.selectbox("Inspect candidate", ids, format_func=lambda i: f"{i} · {v.set_index('candidate_id').loc[i, 'formula'][:90]}")
+            ids = v["candidate_id"].head(limit).tolist()
+            flabel = dict(zip(v["candidate_id"], v["formula"].fillna("")))
+            cid = st.selectbox("Inspect candidate", ids, format_func=lambda i: f"{i} · {flabel.get(i, '')[:90]}")
             cd = store.candidate(db, cid)
             m = store.candidate_metrics(db, cid)
             st.markdown(state_badge(cd["status"]), unsafe_allow_html=True)
@@ -559,6 +592,9 @@ with tabs[5]:
                        "candidate already counts as a trial, so validating more does not loosen the corrections. "
                        "Each candidate takes four backtests and a permutation test (about 30 s each on the demo "
                        "data). The holdout is never run here.")
+            bruns =["__all__"] + (real_runs["run_id"].tolist() if not real_runs.empty else [])
+            brun = st.selectbox("Run", bruns, key="bulk_run",
+                                format_func=lambda r: "All runs" if r == "__all__" else r)
             b = st.columns(2)
             bskip = b[0].checkbox("Skip already validated", value=True, key="bulk_skip")
             bdedup = b[1].checkbox("Skip near-duplicates", value=True, key="bulk_dedup",
@@ -575,7 +611,9 @@ with tabs[5]:
             if do_preview or do_run:
                 from stochastic_discovery.validation.batch import select_batch, validate_batch
                 with st.spinner("Selecting candidates…"):
-                    sel = select_batch(db, dataset(), bn, bskip, bcorr if bdedup else None)
+                    from stochastic_discovery.validation.batch import candidate_pool
+                    sel = select_batch(db, dataset(), bn, bskip, bcorr if bdedup else None,
+                                       pool=candidate_pool(db, None if brun == "__all__" else brun))
                 if sel.chosen.empty:
                     st.info("No candidates left to validate with these settings.")
                 else:
@@ -615,86 +653,93 @@ with tabs[5]:
                     st.caption("Failures by stage: " + " · ".join(f"{k} {v}" for k, v in
                                                                   fails.value_counts().items()))
                 st.dataframe(res, hide_index=True, width="stretch")
-        ids = pool["candidate_id"].head(300).tolist()
-        cid = st.selectbox("Candidate", ids, key="val_cid",
-                           format_func=lambda i: f"{pool.set_index('candidate_id').loc[i, 'status']} · "
-                                                 f"t {pool.set_index('candidate_id').loc[i, 'predictive']:.2f} · "
-                                                 f"{pool.set_index('candidate_id').loc[i, 'formula'][:80]}")
-        c = st.columns([2, 1, 1, 1])
-        who = c[0].text_input("Your name", key="val_who")
-        if c[1].button("Run validation (stages 1–8)", type="primary"):
-            from stochastic_discovery.validation.pipeline import validate_candidate
-            bar = st.progress(0.0)
-            try:
-                rep = validate_candidate(db, cid, dataset(), who or "user", state.strategy_cfg(),
-                                         progress=lambda f: bar.progress(min(f, 1.0)))
-                if rep.passed:
-                    st.success("All pre-holdout stages passed – the one-shot holdout is unlocked.")
-                else:
-                    st.warning("Failed: " + ", ".join(rep.failed))
-            except Exception as e:
-                st.error(str(e))
-        confirm = c[2].checkbox("I authorise the one-shot holdout", key="val_ok")
-        if c[3].button("Run holdout", disabled=not confirm):
-            from stochastic_discovery.validation.pipeline import run_holdout
-            try:
-                res = run_holdout(db, cid, dataset(), who, state.strategy_cfg())
-                if res["passed"]:
-                    st.success("Holdout passed: " + res["reason"])
-                else:
-                    st.error("Holdout failed: " + res["reason"])
-            except PermissionError as e:
-                st.error(str(e))
-        vr = store.q(db, "SELECT attempt, stage, passed, required, reason, details_json, created_at FROM "
-                         "validation_results WHERE candidate_id = ? ORDER BY attempt, created_at", [cid])
-        if vr.empty:
-            st.caption("Not validated yet.")
+        st.markdown("**Choose a candidate**")
+        vpool, vlimit = candidate_filters("val", pool)
+        if vpool.empty:
+            st.info("No candidate matches this run / search.")
         else:
-            last = vr[vr["attempt"] == vr["attempt"].max()]
-            st.markdown(f"**Attempt {int(last['attempt'].iloc[0])}**")
-            for rr in last.itertuples():
-                icon = "✓" if rr.passed else "✕"
-                st.markdown(f"{icon} **{rr.stage}** — {rr.reason}")
-            with st.expander("Stage details (walk-forward folds, DSR, multiple testing, cost stress, holdout)"):
-                for rr in last.itertuples():
-                    st.markdown(f"**{rr.stage}**")
-                    st.json(json.loads(rr.details_json), expanded=False)
-        with st.expander("Explanation report"):
-            from stochastic_discovery.integration.ai_adapter import factual_report
-            from stochastic_discovery.integration.variable_registry import SPEC_BY_NAME
-            cd = store.candidate(db, cid)
-            vd = {k: json.loads(s) for k, s in zip(vr["stage"], vr["details_json"])} if not vr.empty else None
-            ev = store.q(db, "SELECT payload_json FROM discovery_events WHERE candidate_id = ? AND kind = "
-                             "'llm_explanation' ORDER BY created_at DESC LIMIT 1", [cid])
-            llm = json.loads(ev["payload_json"][0]) if not ev.empty else None
-            st.json(factual_report(cd, store.candidate_metrics(db, cid), vd,
-                                   {k: s.description for k, s in SPEC_BY_NAME.items()}, llm), expanded=True)
-            from ai_research.generator import llm_available
-            if st.button("Ask Claude for an interpretation (speculative)", disabled=not llm_available()):
-                from stochastic_discovery.integration.ai_adapter import llm_interpret
+            if len(vpool) > vlimit:
+                st.caption(f"{len(vpool):,} candidates match · listing the first {vlimit:,}; narrow by run or search, "
+                           f"change the sort, or raise the list size to reach the rest.")
+            ids = vpool["candidate_id"].head(vlimit).tolist()
+            vlab = {r.candidate_id: f"{r.status} · t {r.predictive:.2f} · {str(r.formula)[:80]}"
+                    for r in vpool.head(vlimit).itertuples()}
+            cid = st.selectbox("Candidate", ids, key="val_cid", format_func=lambda i: vlab.get(i, i))
+            c = st.columns([2, 1, 1, 1])
+            who = c[0].text_input("Your name", key="val_who")
+            if c[1].button("Run validation (stages 1–8)", type="primary"):
+                from stochastic_discovery.validation.pipeline import validate_candidate
+                bar = st.progress(0.0)
                 try:
-                    llm_interpret(db, cid, who or "user")
-                    st.rerun()
+                    rep = validate_candidate(db, cid, dataset(), who or "user", state.strategy_cfg(),
+                                             progress=lambda f: bar.progress(min(f, 1.0)))
+                    if rep.passed:
+                        st.success("All pre-holdout stages passed – the one-shot holdout is unlocked.")
+                    else:
+                        st.warning("Failed: " + ", ".join(rep.failed))
                 except Exception as e:
                     st.error(str(e))
-            if not llm_available():
-                st.caption("Set ANTHROPIC_API_KEY to enable LLM interpretation. The LLM can never change validation "
-                           "results or statuses.")
-        sel = st.multiselect("Correlation matrix: candidates", ids, ids[:5], max_selections=12, key="corr_ids")
-        if sel:
-            try:
-                from stochastic_discovery.expressions.evaluator import evaluate
-                ds = dataset()
-                rows = ds.discovery_eval_rows()
-                cols = {"SUE": ds.refs["SUE"][rows], "EAR": ds.refs["EAR"][rows], "Composite": ds.refs["composite"][rows]}
-                pl = pool.set_index("candidate_id")
-                for i in sel:
-                    cols[i[-10:]] = evaluate(parse_expression(pl.loc[i, "sexpr"], int(pl.loc[i, "horizon"])),
-                                             ds.ctx)[rows]
-                st.plotly_chart(charts.heatmap(pd.DataFrame(cols).corr(method="spearman"),
-                                               "Rank correlation (discovery period)", 420), width="stretch")
-            except Exception as e:
-                st.caption(f"Correlation matrix unavailable: {e}")
+            confirm = c[2].checkbox("I authorise the one-shot holdout", key="val_ok")
+            if c[3].button("Run holdout", disabled=not confirm):
+                from stochastic_discovery.validation.pipeline import run_holdout
+                try:
+                    res = run_holdout(db, cid, dataset(), who, state.strategy_cfg())
+                    if res["passed"]:
+                        st.success("Holdout passed: " + res["reason"])
+                    else:
+                        st.error("Holdout failed: " + res["reason"])
+                except PermissionError as e:
+                    st.error(str(e))
+            vr = store.q(db, "SELECT attempt, stage, passed, required, reason, details_json, created_at FROM "
+                             "validation_results WHERE candidate_id = ? ORDER BY attempt, created_at", [cid])
+            if vr.empty:
+                st.caption("Not validated yet.")
+            else:
+                last = vr[vr["attempt"] == vr["attempt"].max()]
+                st.markdown(f"**Attempt {int(last['attempt'].iloc[0])}**")
+                for rr in last.itertuples():
+                    icon = "✓" if rr.passed else "✕"
+                    st.markdown(f"{icon} **{rr.stage}** — {rr.reason}")
+                with st.expander("Stage details (walk-forward folds, DSR, multiple testing, cost stress, holdout)"):
+                    for rr in last.itertuples():
+                        st.markdown(f"**{rr.stage}**")
+                        st.json(json.loads(rr.details_json), expanded=False)
+            with st.expander("Explanation report"):
+                from stochastic_discovery.integration.ai_adapter import factual_report
+                from stochastic_discovery.integration.variable_registry import SPEC_BY_NAME
+                cd = store.candidate(db, cid)
+                vd = {k: json.loads(s) for k, s in zip(vr["stage"], vr["details_json"])} if not vr.empty else None
+                ev = store.q(db, "SELECT payload_json FROM discovery_events WHERE candidate_id = ? AND kind = "
+                                 "'llm_explanation' ORDER BY created_at DESC LIMIT 1", [cid])
+                llm = json.loads(ev["payload_json"][0]) if not ev.empty else None
+                st.json(factual_report(cd, store.candidate_metrics(db, cid), vd,
+                                       {k: s.description for k, s in SPEC_BY_NAME.items()}, llm), expanded=True)
+                from ai_research.generator import llm_available
+                if st.button("Ask Claude for an interpretation (speculative)", disabled=not llm_available()):
+                    from stochastic_discovery.integration.ai_adapter import llm_interpret
+                    try:
+                        llm_interpret(db, cid, who or "user")
+                        st.rerun()
+                    except Exception as e:
+                        st.error(str(e))
+                if not llm_available():
+                    st.caption("Set ANTHROPIC_API_KEY to enable LLM interpretation. The LLM can never change validation "
+                               "results or statuses.")
+            sel = st.multiselect("Correlation matrix: candidates", ids, ids[:5], max_selections=12, key="corr_ids")
+            if sel:
+                try:
+                    from stochastic_discovery.expressions.evaluator import evaluate
+                    ds = dataset()
+                    rows = ds.discovery_eval_rows()
+                    cols = {"SUE": ds.refs["SUE"][rows], "EAR": ds.refs["EAR"][rows], "Composite": ds.refs["composite"][rows]}
+                    pl = pool.set_index("candidate_id")
+                    for i in sel:
+                        cols[i[-10:]] = evaluate(parse_expression(pl.loc[i, "sexpr"], int(pl.loc[i, "horizon"])),
+                                                 ds.ctx)[rows]
+                    st.plotly_chart(charts.heatmap(pd.DataFrame(cols).corr(method="spearman"),
+                                                   "Rank correlation (discovery period)", 420), width="stretch")
+                except Exception as e:
+                    st.caption(f"Correlation matrix unavailable: {e}")
 
     st.markdown("---")
     st.markdown("### Null experiments – is the search finding structure or luck?")

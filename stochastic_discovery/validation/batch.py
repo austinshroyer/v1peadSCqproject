@@ -38,18 +38,18 @@ class BatchSelection:
     skipped: list[dict] = field(default_factory=list)  # {candidate_id, formula, reason}
 
 
-def candidate_pool(db: Path) -> pd.DataFrame:
-    """Validation-eligible candidates (real searches only), best OOS t first."""
+def candidate_pool(db: Path, run_id: str | None = None) -> pd.DataFrame:
+    """Validation-eligible candidates (real searches only), best OOS t first; optionally one run's only."""
     from stochastic_discovery.registry import store
     ph = ", ".join("?" * len(ELIGIBLE))
-    pool = store.q(db, f"""SELECT c.candidate_id, c.formula, c.sexpr, c.horizon, c.predictive, c.status,
+    pool = store.q(db, f"""SELECT c.candidate_id, c.run_id, c.formula, c.sexpr, c.horizon, c.predictive, c.status,
                                   (SELECT COUNT(DISTINCT attempt) FROM validation_results v
                                    WHERE v.candidate_id = c.candidate_id) AS n_attempts
                            FROM candidate_signals c
                            WHERE c.valid AND c.duplicate_of IS NULL AND NOT c.is_null AND c.status IN ({ph})
                              AND c.predictive IS NOT NULL
                            ORDER BY c.predictive DESC, c.candidate_id""", list(ELIGIBLE))
-    return pool
+    return pool if run_id is None else pool[pool["run_id"] == run_id].reset_index(drop=True)
 
 
 def _rank_signal(ds: Dataset, sexpr: str, horizon: int, rows: np.ndarray) -> np.ndarray:

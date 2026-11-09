@@ -675,7 +675,7 @@ because the database lives on your Mac.
 | **Risk Management** | Kill-switch and explanation, limit-utilisation table, drawdown vs triggers, volatility and exposure, sector exposure, risk-event history |
 | **Strategy Research** | Parameters, backtests, results, comparisons, variants, cost stress, sensitivity, walk-forward, acceptance |
 | **AI Research Lab** | Status counts, registry, review and test (edit, validate, holdout, lifecycle, LLM critique), new hypotheses (manual or LLM), experiment ledger, correlation, retired |
-| **Stochastic Discovery** | Dashboard, configure & launch (cost estimate), live evolution monitor (pause/resume/terminate), candidate explorer (formula, expression tree, objectives, IC by year/horizon/size/regime, lineage, comparison, human lifecycle actions), novelty archive map + MAP-Elites grid, validation centre (stages, holdout, correlation matrix, explanation report, null experiments), discovery history (lineage graph, survival), variable and operator registries |
+| **Stochastic Discovery** | Dashboard, configure & launch (cost estimate), live evolution monitor (pause/resume/terminate), candidate explorer (filter by run, search by id or formula, sort by OOS t either way, newest, novelty or simplicity, adjustable list size; formula, expression tree, objectives, IC by year/horizon/size/regime, lineage, comparison, human lifecycle actions), novelty archive map + MAP-Elites grid, validation centre (same run / search / sort / list-size picker, bulk validation by run, stages, holdout, correlation matrix, explanation report, null experiments), discovery history (lineage graph, survival), variable and operator registries |
 | **Settings & Data** | Credentials, data-source settings, collection and refresh controls (real and demo), schedule, integrity checks, table counts, pipeline and system logs, known limitations |
 
 Use the sidebar **Data source** toggle to switch between DEMO and REAL. They use separate database files, so demo data
@@ -891,7 +891,7 @@ The fixture is a deterministic 70-company synthetic database built through the r
 | `python run.py discover-null [--demo] --null-kind K [--runs N]` | null experiments (label_permutation, block_shuffle, circular_shift, random_inputs, synthetic_null, synthetic_planted) |
 | `python run.py sade-estimate [--demo] [--pop] [--gens]` | cost estimate before a run |
 | `python run.py sade-validate [--demo] --candidate ID --actor NAME` | validation stages 1–8 |
-| `python run.py sade-validate [--demo] --top N [--include-validated] [--max-corr 0.9] --actor NAME` | stages 1–8 on the top N by OOS t, one by one (holdout not run) |
+| `python run.py sade-validate [--demo] --top N [--run-id RUN] [--include-validated] [--max-corr 0.9] --actor NAME` | stages 1–8 on the top N by OOS t, one by one (holdout not run) |
 | `python run.py sade-holdout [--demo] --candidate ID --actor NAME` | one-shot holdout (after stages 1–8 pass) |
 | `python run.py sade-benchmark [--seed] [--pop] [--gens]` | synthetic recovery / false-discovery benchmark |
 | `python run.py test` | test suite |

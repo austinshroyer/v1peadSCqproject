@@ -511,6 +511,9 @@ def test_bulk_validation_selects_top_n_and_runs_one_by_one(sade_db, sade_dataset
                                                        validate_batch)
     pool = candidate_pool(sade_db)
     assert len(pool) >= 3 and pool["predictive"].is_monotonic_decreasing
+    # one run only
+    r0 = pool["run_id"].iloc[0]
+    assert (candidate_pool(sade_db, r0)["run_id"] == r0).all()
     # no skips: exactly the top N by OOS t
     sel = select_batch(sade_db, sade_dataset, 3, skip_validated=False, max_corr=None, pool=pool)
     assert sel.chosen["candidate_id"].tolist() == pool["candidate_id"].head(3).tolist() and not sel.skipped

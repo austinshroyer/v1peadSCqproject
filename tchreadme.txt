@@ -1822,8 +1822,15 @@ Purpose
     reported over the whole batch. It never calls run_holdout. Trial counts
     are unchanged, because every scored candidate is already a trial.
     UI: Validation centre → "Bulk validation: top N by OOS t" (Preview /
-    Validate batch). CLI: sade-validate --top N [--include-validated]
-    [--max-corr X]; --max-corr 1 keeps near-duplicates.
+    Validate batch; optional Run filter). CLI: sade-validate --top N
+    [--run-id RUN] [--include-validated] [--max-corr X]; --max-corr 1 keeps
+    near-duplicates. candidate_pool(db, run_id) limits the pool to one run.
+  Candidate pickers (Candidate explorer, Validation centre)
+    candidate_filters(): Run (all or one real run, with counts), search by
+    candidate id / formula (explorer: also variables), Sort by (OOS t high→low
+    or low→high, newest, oldest, novelty, simplest) and List size (50–20,000,
+    default 500). Every candidate is reachable; the caption says when more
+    match than are listed.
   Lifecycle
     paper_trading and approved_for_live_consideration need a named human and
     the right predecessor. They are registry states only: nothing wires them

@@ -192,8 +192,10 @@ def _sade(a, db, strategy_cfg) -> None:
     elif a.command == "sade-validate" and a.top:
         from stochastic_discovery.validation.batch import select_batch, validate_batch
         ds = load_dataset(db, strategy_cfg)
+        from stochastic_discovery.validation.batch import candidate_pool
         sel = select_batch(db, ds, a.top, skip_validated=not a.include_validated,
-                           max_corr=a.max_corr if a.max_corr < 1 else None)
+                           max_corr=a.max_corr if a.max_corr < 1 else None,
+                           pool=candidate_pool(db, a.run_id))  # --run-id limits the batch to one run
         for sk in sel.skipped:
             print(f"skip  {sk['candidate_id']}  ({sk['reason']})  {str(sk['formula'])[:70]}")
         if sel.chosen.empty:
