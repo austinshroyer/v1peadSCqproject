@@ -260,6 +260,42 @@ def test_engine_is_reproducible(planted):
     assert all(b2 >= b1 - 1e-12 for b1, b2 in zip(bp, bp[1:]))  # elitism: best never lost
 
 
+def test_validation_score_orders_by_stages_then_t():
+    from stochastic_discovery.validation.pipeline import REQUIRED, validation_score
+
+    def stages(n_pass, t):
+        s = {k: {"passed": i < n_pass} for i, k in enumerate(REQUIRED)}
+        s["purged_walk_forward"]["oos_t"] = t
+        return s
+    assert validation_score(stages(5, -3.0)) > validation_score(stages(4, 9.0))  # more stages always wins
+    assert validation_score(stages(4, 3.0)) > validation_score(stages(4, 1.0))  # then higher OOS t
+    assert 4 <= validation_score(stages(4, float("nan"))) < 5
+
+
+def test_validation_guided_elitism_is_optional_and_carries_validated_elites(planted):
+    import json
+
+    from stochastic_discovery.validation.pipeline import REQUIRED
+    assert DiscoveryConfig(validation_selection=True, vs_candidates=3, vs_elites=5).validate()
+    off = DiscoveryEngine(planted, DiscoveryConfig(population_size=30, generations=2, seed=5))
+    s0 = off.run()
+    assert off.n_loop_validations == 0
+    assert all("validated" not in json.loads(h["stats_json"]) for h in s0.history)
+    cfg = DiscoveryConfig(population_size=30, generations=3, seed=5, validation_selection=True, vs_candidates=4,
+                          vs_elites=2, vs_permutations=40)
+    eng = DiscoveryEngine(planted, cfg)
+    s = eng.run()
+    assert 0 < eng.n_loop_validations <= cfg.generations * cfg.vs_candidates  # survivors are not re-validated
+    for h in s.history[1:]:
+        st = json.loads(h["stats_json"])
+        assert st["validated"] == cfg.vs_candidates and len(st["validation_elites"]) == cfg.vs_elites
+        assert set(st["validation_elites"]) <= set(json.loads(h["survivors_json"]))  # carried forward
+        top = sorted(eng.vs_cache[c]["score"] for c in st["validation_elites"])
+        assert top[0] >= 0 and max(v["score"] for v in eng.vs_cache.values()) <= len(REQUIRED)
+    # holdout is untouched by in-loop validation (stages use discovery rows only) – same guard as discovery
+    assert all(c.result is not None for c in eng.all.values())
+
+
 def test_synthetic_benchmark_recovers_planted_relationship(planted):
     cfg = DiscoveryConfig(population_size=80, generations=10, seed=3, novelty_weight=0.2)
     s = DiscoveryEngine(planted, cfg).run()
@@ -550,6 +586,29 @@ def test_run_deletion_keeps_trial_accounting_and_respects_guards(sade_db, tmp_pa
         with connect(db) as con:
             con.execute("UPDATE discovery_runs SET status = 'running' WHERE run_id = ?", [other])
         assert any("terminate" in b for b in preview(db, other)["blockers"])
+
+
+def test_formal_validation_flags_runs_that_used_validation_selection(sade_db, tmp_path, monkeypatch):
+    import json
+    import shutil
+
+    from core.database import connect
+    from stochastic_discovery.registry import store
+    from stochastic_discovery.validation import pipeline
+    db = tmp_path / "vs.duckdb"
+    shutil.copy(sade_db, db)
+    c = store.q(db, "SELECT candidate_id, run_id FROM candidate_signals WHERE valid AND duplicate_of IS NULL AND "
+                    "NOT is_null AND status NOT IN ('retired') ORDER BY predictive DESC LIMIT 1").iloc[0]
+    run = store.get_run(db, c["run_id"])
+    rc = json.loads(run["config_json"])
+    rc.update(validation_selection=True, vs_candidates=10, vs_elites=3)
+    with connect(db) as con:
+        con.execute("UPDATE discovery_runs SET config_json = ? WHERE run_id = ?", [json.dumps(rc), c["run_id"]])
+    monkeypatch.setattr(pipeline, "validate", lambda *a, **k: {s: {"passed": True, "reason": "stub"}
+                                                               for s in pipeline.REQUIRED})
+    rep = pipeline.validate_candidate(db, c["candidate_id"], None, "Jane")
+    assert "selection_bias" in rep.stages and not rep.stages["selection_bias"]["passed"]
+    assert rep.passed and "selection_bias" not in rep.failed  # informational, not a required stage
 
 
 def test_stochastic_discovery_page_renders_with_runs(sade_db):

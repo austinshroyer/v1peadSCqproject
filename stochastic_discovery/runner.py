@@ -32,11 +32,34 @@ def estimate_cost(ds, cfg: DiscoveryConfig, sample: int = 20) -> dict:
         n_eval = min(n_eval, cfg.max_evaluations)
     eff = 1.0 if cfg.n_workers <= 1 else 0.8 * cfg.n_workers
     secs = per * n_eval / eff + 3 * (cfg.generations + 1)  # + per-generation bookkeeping
+    vs = {}
+    if cfg.validation_selection and cfg.generations:
+        # time one in-loop validation (statistical stages) on the best of a few random candidates; the
+        # backtest stages are not timed – they add roughly 25 s per validation on the demo data
+        from stochastic_discovery.validation.pipeline import validate
+        best, best_t = None, -np.inf
+        for _ in range(8):
+            e = g.random_expression(rng, cfg.init_method)
+            r = evaluate_candidate(e, ds, memo, st)
+            if r.valid and r.objectives["predictive"] > best_t:
+                best, best_t = e, r.objectives["predictive"]
+        per_val = 0.0
+        if best is not None:
+            t1 = time.perf_counter()
+            validate(ds, best, family_t=np.array([best_t]), n_trials=1, null_maxima=[], min_null_runs=0,
+                     n_perm=cfg.vs_permutations, seed=cfg.seed)
+            per_val = time.perf_counter() - t1
+        per_val += 25.0 if cfg.vs_backtests else 0.0
+        n_active = cfg.generations // cfg.vs_every
+        n_val = n_active * cfg.vs_candidates  # upper bound: repeat semi-elites are cached, not re-validated
+        secs += per_val * n_val
+        vs = {"validation_seconds_each": per_val, "max_loop_validations": int(n_val),
+              "validation_minutes_max": per_val * n_val / 60}
     if cfg.max_minutes:
         secs = min(secs, cfg.max_minutes * 60)
     return {"seconds_per_candidate": per, "expected_evaluations": int(n_eval), "workers": cfg.n_workers,
             "estimated_minutes": secs / 60, "estimated_db_rows": int(n_eval * 6),
-            "n_variables": len(g.var_types), "n_operators": len(g.operators)}
+            "n_variables": len(g.var_types), "n_operators": len(g.operators), **vs}
 
 
 def launch_background(db: Path, cfg: DiscoveryConfig, demo: bool, dataset_name: str = "pead_db",
@@ -74,7 +97,7 @@ def run_queued(db: Path, run_id: str, strategy_cfg=None, progress=None):
     ds = load_dataset(db, strategy_cfg)
     store.update_run(db, run_id, dataset_name=ds.name, dataset_hash=ds.meta.get("dataset_hash", ""),
                      data_version=str(ds.meta.get("data_version", "")))
-    return DiscoveryEngine(ds, cfg, db, run_id=run_id, progress=progress).run()
+    return DiscoveryEngine(ds, cfg, db, run_id=run_id, progress=progress, strategy_cfg=strategy_cfg).run()
 
 
 def stale_runs(db: Path, max_age_s: int = 600) -> list[str]:

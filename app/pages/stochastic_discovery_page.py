@@ -205,6 +205,21 @@ with tabs[1]:
                                        help="All variables that exist in this database with ≥ 20 % coverage.")
                 ops = st.multiselect("Operators", sorted(REGISTRY), sorted(REGISTRY))
                 seed_arch = st.checkbox("Seed from the archive of previous runs", p.seed_from_archive)
+                st.markdown("**Validation-guided elitism** (optional; slow with backtests)")
+                vsel = st.checkbox(
+                    "Validate the top semi-elites each generation and carry the best validation scores forward",
+                    value=False, key="vs_on",
+                    help="Each active generation runs validation stages 1–8 (discovery data only, never the "
+                         "holdout) on the top N candidates by OOS t. The ones passing the most stages become the "
+                         "generation's elites instead of the best OOS t. Their later formal validation is then "
+                         "biased upward – the holdout is the unbiased test for them.")
+                c = st.columns(4)
+                vs_n = c[0].number_input("Semi-elites validated (N)", 1, 200, 10, key="vs_n")
+                vs_k = c[1].number_input("Validated elites kept", 1, 200, 3, key="vs_k")
+                vs_every = c[2].number_input("Every N generations", 1, 100, 1, key="vs_every")
+                vs_perm = c[3].number_input("Permutations per validation", 20, 1000, 100, 10, key="vs_perm")
+                vs_bt = st.checkbox("Include backtest stages (adds ~25 s per validation)", value=False,
+                                    key="vs_bt")
                 c = st.columns(2)
                 est = c[0].form_submit_button("Estimate cost")
                 go_ = c[1].form_submit_button("Launch discovery run", type="primary")
@@ -214,7 +229,9 @@ with tabs[1]:
                                   immigrant_rate=imm, elite_count=int(elite), seed=int(seed),
                                   horizons=tuple(sorted(hz)) or (20,), objectives=tuple(objs) or ("predictive",),
                                   n_workers=int(workers), max_minutes=budget or None, variables=vars_ or None,
-                                  operators=ops or None, seed_from_archive=seed_arch)
+                                  operators=ops or None, seed_from_archive=seed_arch, validation_selection=vsel,
+                                  vs_candidates=int(vs_n), vs_elites=int(vs_k), vs_every=int(vs_every),
+                                  vs_permutations=int(vs_perm), vs_backtests=vs_bt)
             errs = cfg.validate()
             for e in errs:
                 st.error(e)
@@ -224,7 +241,15 @@ with tabs[1]:
                 st.session_state["sade_estimate"] = e
                 st.info(f"≈ **{e['estimated_minutes']:.1f} min** for ~{e['expected_evaluations']:,} evaluations "
                         f"({e['seconds_per_candidate'] * 1000:.0f} ms each, {e['workers']} worker(s)); "
-                        f"{e['n_variables']} variables × {e['n_operators']} operators.")
+                        f"{e['n_variables']} variables × {e['n_operators']} operators."
+                        + (f" Includes up to **{e['validation_minutes_max']:.1f} min** of in-loop validation "
+                           f"({e['max_loop_validations']:,} validations at ~{e['validation_seconds_each']:.1f} s; "
+                           f"semi-elites that survive are not re-validated, so usually less)."
+                           if "max_loop_validations" in e else ""))
+                if cfg.validation_selection:
+                    st.warning("Validation-guided elitism selects on stages 1–8, so candidates from this run will "
+                               "look better in formal validation than they are. Run your null searches with the "
+                               "same setting, and treat the one-shot holdout as the real test.")
             if go_ and not errs:
                 from stochastic_discovery.runner import launch_background
                 rid = launch_background(db, cfg, state.data_mode() == "DEMO", ds.name,
@@ -281,6 +306,22 @@ with tabs[2]:
             if g.empty:
                 st.caption("Waiting for the first generation…")
                 return
+            if cfg.get("validation_selection"):
+                vrows = []
+                for gr in g.itertuples():
+                    sj = json.loads(gr.stats_json or "{}")
+                    if "validated" in sj:
+                        forms = [(store.candidate(db, x) or {}).get("formula") or x for x in sj["validation_elites"]]
+                        vrows.append({"generation": gr.generation, "semi-elites validated": sj["validated"],
+                                      "best score (stages passed + tie-break)": sj["best_validation_score"],
+                                      "validated elites kept": " · ".join(str(f)[:60] for f in forms)})
+                st.markdown(f"**Validation-guided elitism** – top {cfg.get('vs_candidates')} by OOS t validated, "
+                            f"best {cfg.get('vs_elites')} kept, every {cfg.get('vs_every')} generation(s)"
+                            + (", with backtests" if cfg.get("vs_backtests") else ""))
+                if vrows:
+                    st.dataframe(pd.DataFrame(vrows), hide_index=True, width="stretch")
+                else:
+                    st.caption("No validation step has run yet.")
             l, rr = st.columns(2)
             with l:
                 fig = go.Figure()
@@ -664,9 +705,12 @@ with tabs[5]:
     npop = c[2].number_input("Population", 10, 500, 60)
     ngen = c[3].number_input("Generations", 1, 50, 5)
     st.caption(f"**{NULL_KINDS[nk][0]}** Limitation: {NULL_KINDS[nk][1]}")
+    nvs = st.checkbox("Use validation-guided elitism (N = 10, keep 3) – match real runs that use it", value=False,
+                      key="null_vs")
     if st.button("Launch null experiment (background)"):
         from stochastic_discovery.runner import launch_background
-        ncfg = mode_preset("evolutionary", population_size=int(npop), generations=int(ngen), seed_from_archive=False)
+        ncfg = mode_preset("evolutionary", population_size=int(npop), generations=int(ngen), seed_from_archive=False,
+                           validation_selection=nvs)
         launch_background(db, ncfg, state.data_mode() == "DEMO", null_kind=nk, null_seed=int(nseed))
         st.success("Null experiment started – results appear below when it finishes.")
     ne = qq("SELECT kind, run_id, created_at, summary_json FROM null_experiments ORDER BY created_at DESC")

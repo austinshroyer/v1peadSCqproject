@@ -43,6 +43,17 @@ class DiscoveryConfig:
     min_coverage: float = 0.5
     interesting_t: float = 2.0
     mutation_weights: dict = field(default_factory=dict)
+    # optional validation-guided elitism (slow): every `vs_every` generations, run validation stages 1–8 on
+    # the top `vs_candidates` candidates by OOS t ("semi-elites") and carry the `vs_elites` best validation
+    # scores forward as the generation's elites (instead of the best OOS t). Stages run on discovery data only;
+    # the holdout is never touched. Candidates chosen this way have been selected on validation, so their later
+    # formal validation is biased upward – the one-shot holdout is the unbiased test for them.
+    validation_selection: bool = False
+    vs_candidates: int = 10
+    vs_elites: int = 3
+    vs_every: int = 1
+    vs_backtests: bool = False  # include the backtest parts of cost stress / DSR (much slower; real runs only)
+    vs_permutations: int = 100
 
     def validate(self) -> list[str]:
         e = []
@@ -69,6 +80,17 @@ class DiscoveryConfig:
             e.append("unknown selection_method")
         if not set(self.horizons) <= {5, 10, 20, 40, 60} or not self.horizons:
             e.append("horizons must be a subset of 5/10/20/40/60")
+        if self.validation_selection:
+            if not 1 <= self.vs_candidates <= 200:
+                e.append("vs_candidates must be in [1, 200]")
+            if not 1 <= self.vs_elites <= self.vs_candidates:
+                e.append("vs_elites must be between 1 and vs_candidates")
+            if self.vs_elites > self.population_size:
+                e.append("vs_elites must not exceed population_size")
+            if self.vs_every < 1:
+                e.append("vs_every must be ≥ 1")
+            if not 20 <= self.vs_permutations <= 1000:
+                e.append("vs_permutations must be in [20, 1000]")
         return e
 
     def to_json(self) -> str:

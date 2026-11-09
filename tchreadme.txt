@@ -1190,7 +1190,7 @@ Pages
 21. TEST SUITE (tests/)
 ================================================================================
 
-Run: python run.py test (pytest, ~3 min, 120 tests, no network; 41 of them cover S-ADE, see 27.11).
+Run: python run.py test (pytest, ~3 min, 123 tests, no network; 44 of them cover S-ADE, see 27.11).
 
 Fixture: conftest.demo_db is a session-scoped 70-company synthetic database
 (2014–2021) built through the real ingestion path. demo_db_copy is a writable
@@ -1714,6 +1714,22 @@ Purpose
     5. Evaluate, then recompute novelty over population + offspring.
     6. survivors(): round(novelty_weight·N) slots by novelty, the rest by
        NSGA-II; elite_count best-predictive candidates are forced in.
+       Optional validation-guided elitism (cfg.validation_selection; every
+       vs_every generations): the top vs_candidates valid non-duplicates by
+       predictive go through pipeline.validate() with
+         family_t = DB scored predictive (real runs) + this run's,
+         n_trials = trial_counts().total at start + new trials so far,
+         null_maxima from null_experiments, min_null_runs = 0,
+         n_perm = vs_permutations, db only if vs_backtests (never for null
+         runs), persist_backtests = False.
+       validation_score() = required stages passed + 0.99 × (0.5 + 0.5·
+       tanh(walk-forward OOS t / 4)). The vs_elites best replace the
+       predictive elites for that generation. Results are cached per
+       candidate (deterministic), logged as loop_validation events, and
+       summarised in the generation's stats_json (validated,
+       validation_elites, best_validation_score). Nothing is written to
+       validation_results and no status changes. validate_candidate() adds a
+       non-required selection_bias stage for candidates from such runs.
     7. Persist: candidates, trees, evaluations, fingerprints, mutations,
        crossovers, archive rows, events, the generation row and Pareto ranks
        in ONE transaction. Then one ledger row (kind sade_generation).
@@ -1932,7 +1948,7 @@ Purpose
     and runs once. Null searches calibrate the search as a whole, which the
     DSR or BH alone cannot.
 
-27.11 Tests (tests/test_sade.py, 39)
+27.11 Tests (tests/test_sade.py, 44)
   * grammar: generation, reproducibility, diversity
   * evaluation: arithmetic, safe division, lag, ts_mean, surprise
   * PIT: cs_rank, future-price perturbation of the real dataset
@@ -1956,6 +1972,8 @@ Purpose
   * workflow: validation and the one-shot human holdout
   * bulk validation: top-N order, validated / near-duplicate skips, errors
     do not stop the batch
+  * validation-guided elitism: optional, validated elites survive, cache,
+    selection_bias flag; validation_score ordering
   * run deletion: holdout / active / named-person guards, no orphans,
     deleted trials drop out of the count
   * UI: page render with runs

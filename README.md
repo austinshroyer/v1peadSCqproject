@@ -534,6 +534,25 @@ From the UI (**Configure & launch**):
 The run continues in a background process. **Live evolution** shows fitness, novelty and complexity distributions,
 diversity, mutation and crossover statistics, and the best candidates, with **Pause / Resume / Terminate**.
 
+**Validation-guided elitism (optional, off by default).** Tick it under **Configure & launch**, or pass
+`--validation-selection` to `discover`. Every active generation it:
+1. takes the top N candidates by OOS t (the "semi-elites", default 10);
+2. runs validation stages 1–8 on each, using discovery data only (the holdout is never touched);
+3. scores each by the number of required stages passed, with the walk-forward OOS t as a tie-break;
+4. carries the best K (default 3) forward as that generation's elites, instead of the best OOS t.
+
+Settings: N, K, how often it runs ("every N generations"), permutations per validation (default 100) and whether to
+include the backtest stages. A candidate that stays among the semi-elites is validated only once. Without backtests
+each validation takes about a second on the demo data; with backtests about 28 seconds. **Estimate cost** includes
+the validation time.
+
+Two cautions:
+- Candidates from such a run were partly *selected* on stages 1–8, so passing them later is weaker evidence. Their
+  formal validation shows an extra, non-required `selection_bias` line saying so. The one-shot holdout is the
+  unbiased test for them.
+- For a fair comparison, run null searches with the same setting (a checkbox beside **Launch null experiment**, or
+  `discover-null --validation-selection`).
+
 From the CLI:
 
 ```bash
@@ -544,6 +563,9 @@ python run.py discover --sade-mode evolutionary --pop 120 --gens 15 --workers 3
 ```
 ```bash
 python run.py discover-null --demo --null-kind label_permutation --runs 3 --pop 60 --gens 4
+```
+```bash
+python run.py discover --demo --pop 120 --gens 15 --validation-selection --vs-n 10 --vs-keep 3
 ```
 ```bash
 python run.py sade-estimate --demo --pop 200 --gens 20
@@ -802,7 +824,7 @@ Full list: [docs/LIMITATIONS.md](docs/LIMITATIONS.md), also shown in the app. Th
 python run.py test
 ```
 
-120 tests, no network, about 3 minutes. They cover:
+123 tests, no network, about 3 minutes. They cover:
 
 - SUE arithmetic, history requirements, the zero-dispersion floor, and exclusion of the current quarter.
 - XBRL quarterisation (derived Q4, and no use of YTD values filed later).
@@ -822,7 +844,7 @@ python run.py test
 - FMP: parsers against documented payloads, a mocked HTTP client (error messages, call budget, key never leaked),
   resumable budgeted enrichment, calendar-snapshot point-in-time rules (including a future-snapshot injection),
   the vendor-date override, the market-cap fallback, and the source registry.
-- Stochastic discovery (`tests/test_sade.py`, 41 tests):
+- Stochastic discovery (`tests/test_sade.py`, 44 tests):
   - Genetic programming: typed generation, reproducibility, every mutation operator, crossover limits, parser
     round-trips that reject code, simplification, and structural plus behavioural duplicate detection.
   - Selection and novelty: NSGA-II sorting and crowding, novelty slots, kNN novelty, archive and MAP-Elites
@@ -840,6 +862,8 @@ python run.py test
   - Workflow: validation, and the one-shot, human-authorised holdout.
   - Bulk validation: top-N order, skipping validated candidates and near-duplicates, and a batch that
     continues past an error.
+  - Validation-guided elitism: off by default, validated elites carried forward, no re-validation of survivors,
+    and the `selection_bias` flag on formal validation.
   - Run deletion: guards (holdout used, active run, named person), no orphaned rows, and the deleted run's trials
     dropping out of the count.
   - Lifecycle: the human-approval gate.
@@ -863,6 +887,7 @@ The fixture is a deterministic 70-company synthetic database built through the r
 | `python run.py paper [--demo] [--create \| --reset] [--start-date]` | create, reset or run the paper account |
 | `python run.py check [--demo]` | data-integrity checks |
 | `python run.py discover [--demo] [--sade-mode exploratory\|evolutionary] [--pop] [--gens] [--seed] [--workers] [--max-minutes]` | stochastic discovery run |
+| `python run.py discover ... --validation-selection [--vs-n 10] [--vs-keep 3] [--vs-every 1] [--vs-backtests]` | with validation-guided elitism (also accepted by `discover-null`) |
 | `python run.py discover-null [--demo] --null-kind K [--runs N]` | null experiments (label_permutation, block_shuffle, circular_shift, random_inputs, synthetic_null, synthetic_planted) |
 | `python run.py sade-estimate [--demo] [--pop] [--gens]` | cost estimate before a run |
 | `python run.py sade-validate [--demo] --candidate ID --actor NAME` | validation stages 1–8 |

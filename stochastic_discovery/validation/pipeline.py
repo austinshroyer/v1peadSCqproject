@@ -62,6 +62,15 @@ def _pct(x) -> str:
     return f"{x:+.2%}" if x is not None and np.isfinite(x) else "n/a"
 
 
+def validation_score(stages: dict) -> float:
+    """Ranking score for validation-guided elitism: required stages passed (0–8) plus a tie-break in [0, 0.99)
+    from the purged walk-forward OOS t, so passing more stages always beats a higher t."""
+    passed = sum(1 for k in REQUIRED if stages.get(k, {}).get("passed"))
+    t = stages.get("purged_walk_forward", {}).get("oos_t")
+    tb = 0.5 + 0.5 * float(np.tanh(t / 4.0)) if t is not None and np.isfinite(t) else 0.0
+    return passed + 0.99 * tb
+
+
 def _stage(passed: bool, reason: str, **details) -> dict:
     return {"passed": bool(passed), "reason": reason, **details}
 
@@ -69,7 +78,7 @@ def _stage(passed: bool, reason: str, **details) -> dict:
 def validate(ds: Dataset, expr: Expression, *, family_t: np.ndarray | None = None, n_trials: int | None = None,
              null_maxima: list[float] | None = None, min_null_runs: int = 3, db: Path | None = None,
              strategy_cfg=None, fdr_q: float = 0.10, n_perm: int = 300, seed: int = 0,
-             prior_aug_sharpes: list[float] | None = None, progress=None) -> dict:
+             prior_aug_sharpes: list[float] | None = None, progress=None, persist_backtests: bool = True) -> dict:
     """Run stages 1–8. ``family_t`` = OOS IC t-stats of every scored candidate in the search family."""
     def prog(f):
         if progress:
@@ -144,7 +153,8 @@ def validate(ds: Dataset, expr: Expression, *, family_t: np.ndarray | None = Non
         start = pd.Timestamp(int(ds.dates[ds.eval_mask].min()), unit="D")
         hold = pd.Timestamp(int(ds.holdout_start), unit="D")
         end = cal.offset(hold, -((cfg.holding_days if cfg else 60) + 5))
-        bt = augmented_backtests(db, ds, expr, d, start, end, cfg, persist_name=f"S-ADE {expr.key()[:60]} (dev)")
+        bt = augmented_backtests(db, ds, expr, d, start, end, cfg, persist_name=(f"S-ADE {expr.key()[:60]} (dev)"
+                                                                         if persist_backtests else None))
         details["backtest"] = {k: vv for k, vv in bt.items() if k not in _SERIES_KEYS}
         # judged on what the candidate ADDS at doubled costs, not on whether the
         # base strategy happens to be profitable over this period
@@ -276,6 +286,17 @@ def validate_candidate(db: Path, candidate_id: str, ds: Dataset, actor: str = "u
     stages = validate(ds, expr, family_t=fam, n_trials=max(trials["total"], 1), null_maxima=nm,
                       min_null_runs=min_null_runs, db=db, strategy_cfg=strategy_cfg, prior_aug_sharpes=prior_sh,
                       progress=progress)
+    run = store.get_run(db, c["run_id"]) if c.get("run_id") else None
+    try:
+        run_cfg = json.loads(run["config_json"]) if run and run.get("config_json") else {}
+    except Exception:
+        run_cfg = {}
+    if run_cfg.get("validation_selection"):
+        # informational, not required: flags that these stages took part in selecting the candidate
+        stages["selection_bias"] = _stage(
+            False, "this candidate's run used validation-guided elitism, so stages 1–8 helped select it and "
+                   "passing them is weaker evidence than usual; the one-shot holdout is the unbiased test",
+            run_id=c["run_id"], vs_candidates=run_cfg.get("vs_candidates"), vs_elites=run_cfg.get("vs_elites"))
     attempt = int(store.q(db, "SELECT COALESCE(MAX(attempt), 0) AS a FROM validation_results WHERE candidate_id = ?",
                           [candidate_id])["a"][0]) + 1
     failed = [k for k in REQUIRED if not stages.get(k, {}).get("passed")]

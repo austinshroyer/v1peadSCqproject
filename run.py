@@ -70,6 +70,13 @@ def main() -> None:
     p.add_argument("--null-kind", default="label_permutation")
     p.add_argument("--runs", type=int, default=1)
     p.add_argument("--candidate")
+    p.add_argument("--validation-selection", action="store_true",
+                   help="discover / discover-null: validation-guided elitism (validate the top semi-elites each "
+                        "generation and keep the best validation scores as elites; slow)")
+    p.add_argument("--vs-n", type=int, default=10, help="semi-elites validated per generation")
+    p.add_argument("--vs-keep", type=int, default=3, help="validated elites carried forward")
+    p.add_argument("--vs-every", type=int, default=1, help="run the validation step every N generations")
+    p.add_argument("--vs-backtests", action="store_true", help="include backtest stages in in-loop validation")
     p.add_argument("--top", type=int, help="sade-validate: validate the top N candidates by OOS t, one by one")
     p.add_argument("--include-validated", action="store_true",
                    help="sade-validate --top: also re-validate candidates that already have an attempt")
@@ -158,6 +165,9 @@ def _sade(a, db, strategy_cfg) -> None:
             return DiscoveryConfig.from_json(a.config_json)
         over = {k: v for k, v in {"population_size": a.pop, "generations": a.gens, "seed": a.seed,
                                   "n_workers": a.workers, "max_minutes": a.max_minutes}.items() if v is not None}
+        if a.validation_selection:
+            over.update(validation_selection=True, vs_candidates=a.vs_n, vs_elites=a.vs_keep, vs_every=a.vs_every,
+                        vs_backtests=a.vs_backtests)
         return mode_preset(a.sade_mode, **over)
 
     if a.command == "discover" and a.run_id:
@@ -166,7 +176,7 @@ def _sade(a, db, strategy_cfg) -> None:
     elif a.command == "discover":
         from stochastic_discovery.engine.discovery_engine import DiscoveryEngine
         ds = load_dataset(db, strategy_cfg, progress=prog)
-        r = DiscoveryEngine(ds, cfg_from_args(), db, progress=prog).run()
+        r = DiscoveryEngine(ds, cfg_from_args(), db, progress=prog, strategy_cfg=strategy_cfg).run()
     elif a.command == "discover-null":
         from stochastic_discovery.validation.null_experiments import run_null_experiment
         ds = load_dataset(db, strategy_cfg, progress=prog)

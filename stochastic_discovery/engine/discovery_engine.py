@@ -9,6 +9,9 @@
         immigrants← fresh random trees (keeps diversity up)
         evaluate offspring (behaviourally de-duplicated by signal hash)
         survivors ← novelty slots + NSGA-II over the enabled objectives (+ forced elites)
+        [optional] validation-guided elitism: the top ``vs_candidates`` by OOS t go
+                    through validation stages 1–8 (discovery data only) and the
+                    ``vs_elites`` best validation scores become the forced elites
         archive   ← novelty archive + MAP-Elites update (never deletes)
         persist generation, check pause / resume / terminate / budget
 
@@ -99,7 +102,8 @@ def build_grammar(ds: Dataset, cfg: DiscoveryConfig) -> Grammar:
 
 class DiscoveryEngine:
     def __init__(self, ds: Dataset, cfg: DiscoveryConfig, db_path: Path | None = None, run_id: str | None = None,
-                 progress=None, is_null: bool = False, null_kind: str | None = None, use_db_archive: bool = True):
+                 progress=None, is_null: bool = False, null_kind: str | None = None, use_db_archive: bool = True,
+                 strategy_cfg=None):
         errs = cfg.validate()
         if errs:
             raise ValueError("; ".join(errs))
@@ -122,6 +126,12 @@ class DiscoveryEngine:
         self.all: dict[str, Candidate] = {}
         self.use_db_archive = use_db_archive and db_path is not None and not is_null
         self._pending_events: list[dict] = []
+        self.strategy_cfg = strategy_cfg
+        self.vs_cache: dict[str, dict] = {}  # candidate_id → in-loop validation result (deterministic)
+        self.vs_family: np.ndarray = np.zeros(0)
+        self.vs_nulls: list[float] = []
+        self.vs_trials_base = 0
+        self.n_loop_validations = 0
 
     # ------------------------------------------------------------------ helpers
     def _new_id(self, gen: int) -> str:
@@ -254,6 +264,58 @@ class DiscoveryEngine:
         nov = novelty_scores(fps, refm, self.cfg.novelty_k, self.cfg.distance_metric)
         for c, v in zip(live, nov):
             c.novelty = float(v)
+
+    # ------------------------------------------------------------------ validation-guided elitism
+    def _vs_setup(self) -> None:
+        """Search family, null maxima and trial count from the database, loaded once per run."""
+        if self.db is None:
+            return
+        from stochastic_discovery.registry import store
+        if not self.is_null:
+            self.vs_family = store.q(self.db, """SELECT predictive FROM candidate_signals WHERE valid
+                                                 AND duplicate_of IS NULL AND NOT is_null""")["predictive"].to_numpy(float)
+            self.vs_trials_base = store.trial_counts(self.db)["total"]
+        nulls = store.q(self.db, "SELECT summary_json FROM null_experiments WHERE kind <> 'synthetic_planted'")
+        self.vs_nulls = [m for m in (json.loads(s).get("max_predictive") for s in nulls["summary_json"])
+                         if m is not None and np.isfinite(m)]
+
+    def _validation_elites(self, gen: int, combined: list[Candidate], valid: np.ndarray, stats: dict) -> list[int]:
+        """Validate the top semi-elites by OOS t; return indices of the best validation scores."""
+        from stochastic_discovery.validation.pipeline import REQUIRED, validate, validation_score
+        cfg = self.cfg
+        semi = sorted([i for i in range(len(combined)) if valid[i]],
+                      key=lambda i: -combined[i].result.objectives["predictive"])[: cfg.vs_candidates]
+        own = np.array([c.result.objectives["predictive"] for c in self.hash_owner.values()], dtype=float)
+        fam = np.concatenate([self.vs_family, own])
+        n_trials = max(self.vs_trials_base + self.n_new_trials, 1)
+        use_bt = cfg.vs_backtests and self.db is not None and not self.is_null
+        scores = {}
+        for j, i in enumerate(semi):
+            c = combined[i]
+            if c.cid not in self.vs_cache:
+                self._emit(f"generation {gen}: validating semi-elite {j + 1}/{len(semi)}",
+                           gen / max(cfg.generations, 1))
+                try:
+                    stg = validate(self.ds, c.expr, family_t=fam[np.isfinite(fam)], n_trials=n_trials,
+                                   null_maxima=self.vs_nulls, min_null_runs=0, db=self.db if use_bt else None,
+                                   strategy_cfg=self.strategy_cfg, n_perm=cfg.vs_permutations, seed=cfg.seed,
+                                   persist_backtests=False)
+                    sc = validation_score(stg)
+                    failed = [k for k in REQUIRED if not stg.get(k, {}).get("passed")]
+                except Exception as e:  # a failing validation must not kill the run
+                    sc, failed = -1.0, [f"error: {type(e).__name__}: {e}"[:200]]
+                self.vs_cache[c.cid] = {"score": sc, "failed": failed, "generation": gen}
+                self.n_loop_validations += 1
+                self._pending_events.append({"candidate_id": c.cid, "kind": "loop_validation",
+                                             "payload_json": json.dumps({"generation": gen, "score": sc,
+                                                                         "stages_passed": int(max(sc, 0)),
+                                                                         "failed": failed, "backtests": use_bt})})
+            scores[i] = self.vs_cache[c.cid]["score"]
+        chosen = sorted(scores, key=lambda i: (-scores[i], -combined[i].result.objectives["predictive"]))
+        chosen = chosen[: cfg.vs_elites]
+        stats.update({"validated": len(semi), "validation_elites": [combined[i].cid for i in chosen],
+                      "best_validation_score": max(scores.values()) if scores else None})
+        return chosen
 
     def _is_interesting(self, c: Candidate) -> bool:
         m = c.result.metrics
@@ -416,6 +478,8 @@ class DiscoveryEngine:
         try:
             self._emit("reference signals", 0.0)
             self.ref_fps = self._reference_fingerprints()
+            if cfg.validation_selection:
+                self._vs_setup()
             seeds = self._load_db_state() if self.use_db_archive else []
             pop: list[Candidate] = []
             for e in seeds:
@@ -506,6 +570,10 @@ class DiscoveryEngine:
                 # forced elites by predictive objective
                 elite = sorted([i for i in range(len(combined)) if valid[i]],
                                key=lambda i: -combined[i].result.objectives["predictive"])[: cfg.elite_count]
+                if cfg.validation_selection and gen % cfg.vs_every == 0:
+                    vel = self._validation_elites(gen, combined, valid, stats)
+                    if vel:
+                        elite = vel  # validation-guided elitism replaces the OOS-t elites this generation
                 for i in elite:
                     if i not in keep:
                         keep[-1 - elite.index(i)] = i
